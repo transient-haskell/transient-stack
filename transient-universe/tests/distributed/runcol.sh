@@ -3,7 +3,9 @@
 S=$(cd $(dirname $0) && pwd); T=$S/run-$1; B=$2; P=$3; rm -rf $T; mkdir -p $T
 c() { curl --raw -siN -m 2 ${2:+-H "Cookie: state=$2"} "http://127.0.0.1:$P/$1" > $T/last.out; }
 (cd $T && sleep 30 | timeout 12 $S/$B -p start/127.0.0.1/$P/saveonexit > out1.log 2>&1 &)
-sleep 4; c test/a; sleep 9
+sleep 4; c test/a; sleep 8
+# the node takes about a second to end after the signal: the port must be free before it starts again
+while (exec 3<>/dev/tcp/127.0.0.1/$P) 2>/dev/null; do sleep 0.2; done
 (cd $T && sleep 30 | timeout 14 $S/$B -p start/127.0.0.1/$P/jobs/exec > out2.log 2>&1 &)
 sleep 5; c test/b; sleep 3
 # the endpoint "results" has to exist and work after the restart: it is invoked with the session of the call that completed the

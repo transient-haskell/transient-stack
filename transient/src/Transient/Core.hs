@@ -187,12 +187,17 @@ hangFrom st = do
 
 
 
+-- | Evaluates the spine of a list and gives it back
+forceSpine :: [a] -> [a]
+forceSpine xs = length xs `seq` xs
+
 removeChild st= do
     mparent <- liftIO $ readIORef $ parent st
     case mparent of
      Nothing -> return ()
-     Just parent ->  modifyMVar (children parent) $ \ths ->
-                    return (filter (\st' -> threadId st' /= threadId st) ths,())
+     Just parent ->  modifyMVar (children parent) $ \ths -> do
+                    ths' <- evaluate $ forceSpine $ filter (\st' -> threadId st' /= threadId st) ths
+                    return (ths',())
                   -- !> ("removeChild",threadId st, "from",threadId parent)
 
 
@@ -1183,8 +1188,10 @@ freelogic activethis  sthis= liftIO $ do
 
       -- deadthis <- isDead sthis
 
-      let othersInParent = deleteBy (\s s' -> threadId s == threadId s') sthis chsparent
-          stparent= fromJust mparent
+      -- the list is evaluated before it is stored: a lazy `deleteBy` would capture the state of the thread that ends, and the
+      -- next removal would wrap this one in another thunk, so every thread that has ended stays alive while the parent does
+      othersInParent <- evaluate $ forceSpine $ deleteBy (\s s' -> threadId s == threadId s') sthis chsparent
+      let stparent= fromJust mparent
           deadparent = isDeadAndNoListeners stparent
           isActiveParent= not $ null othersInParent && deadparent
 

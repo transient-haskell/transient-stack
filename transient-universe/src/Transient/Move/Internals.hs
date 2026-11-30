@@ -109,7 +109,8 @@ import System.Mem.StableName
 import Unsafe.Coerce
 import System.Environment
 import Data.Default
-import System.IO.Error (isResourceVanishedError)
+import System.IO.Error (isResourceVanishedError, ioeGetErrorType)
+import GHC.IO.Exception (IOErrorType(InvalidArgument))
 
 pk = BS.pack
 up = BS.unpack
@@ -291,45 +292,6 @@ forkTo node = beamTo node <|> return ()
 -- By default, the connection remains open for streaming additional requests and responses.
 callTo :: Loggable a => Node -> Cloud a -> Cloud a
 callTo node remoteProc = wormhole node $ atRemote remoteProc
-
-
--- | When distributed computations execute concurrent actions, this prefix is needed if there are further distributed computations in the mondad. This happens in applicatives or any binary operation (that makes use of applicative). This primitive sandbox the distributed concurrent operation and his result is logged.
-
--- concurrentCloud ::  Cloud a -> Cloud a
-
--- concurrentCloud clcomp=  do
---   log <- getLog
-
---   isapp <- gets isApplicative
---   modify $ \s ->s{isApplicative= True}
---   when (not isapp) $ Cloud $ endpoint Nothing <|> guard (not $ recover log)
---   r <-    clcomp <|>  do modify $ \s -> s{isApplicative= isapp} ; empty
---   modify $ \s -> s{isApplicative= isapp}
---   return r
-
-
--- | Superseded by the applicative of 'Cloud' ('apTransIO' in "Transient.LEngine"), which resolves the
--- distributed applicatives by itself: it is no longer necessary to wrap them. It is kept for the programs that
--- already use it, and none of the tests does.
---
--- It makes an endpoint before the computation and sets the 'isApplicative' flag while it runs.
-concurrentCloud :: Loggable a =>  Cloud a -> Cloud a
-concurrentCloud cl=   do
-    log  <- getLog
-    onAll $ endpoint Nothing <|> guard (not $ recover log)
-    isapp <- gets isApplicative
-    let restoreflag= do modify $ \s -> s{isApplicative= isapp} 
-
-    modify $ \s ->s{isApplicative= True} 
-
-    local $ sandboxData (ofType :: PrevClos)  $ do
-           r <- unCloud cl   <|> (restoreflag >> empty)
-           restoreflag
-           return r
-
-
-
-
 
 -- | Run @x@ aside and go on with the computation (the 'Cloud' version of a fork). 'abduce' is logged: the log of the
 -- branch of @x@ has its result and the log of the other branch has the @w\/@ of the alternative, so a replay knows
@@ -624,7 +586,8 @@ teleport =  do
   -- computation goes on by the message injected in the endpoint. The alternatives after the term of the call belong to
   -- the caller, so they must not be executed here, except if the term is skipped by a "w/" in the log: then it is the
   -- alternative which has to run. In an applicative the next term must run, so nothing is marked there
-  onAll $ endpoint Nothing <|> do
+  -- the endpoint of the caller waits for the responses, which can arrive after a restart: it is stored while the call lasts
+  onAll $ (if calling conn && not (recover log) then endpointPinned else endpoint) Nothing <|> do
             app <- gets isApplicative
             when (recover log && not (calling conn) && not app) $ do
               segment <- if null (restLog log) then return mempty else toLazyByteString <$> firstFragment (restLog log)
@@ -730,7 +693,20 @@ finishJob = do
   mjob <- getData :: TransIO (Maybe Job)
   forM_ mjob $ \j -> unless (jobScoped j) $ do
     liftIO $ atomically $ delJob j
+    releaseJobEndpoint j
     delState j
+
+-- | The endpoint of a job keeps a listener (see 'Transient.Move.Job.job') that is not needed once the job is finished. While
+-- it is there, the thread of the job is never inactive, so the finish of the call that started it (see 'notifyCallingNode')
+-- does not fire. The closure is left without subscription, as if its last message had arrived.
+releaseJobEndpoint :: Job -> TransIO ()
+releaseJobEndpoint j = liftIO $ do
+  let dbr= jobClosure j
+  mev <- atomically $ do
+    mc <- readDBRef dbr
+    forM_ mc $ \c -> writeDBRef dbr c {localEvar = Nothing}
+    return $ mc >>= localEvar
+  forM_ mev cleanEVar
 
 -- | The connection to respond to. In a called side whose connection is a Self connection (the replay of a job
 -- after a restart, which has no connection to the caller), it is opened to the node of the caller, stored in the closure
@@ -783,6 +759,12 @@ notifyCalledNode conn = do
     -- listener, is the one that orders the kill
     mclos <- liftIO $ atomically $ readDBRef (getDBRef (kLocalClos sess clos) :: DBRef LocalClosure)
     unless (maybe False (isJust . localEvar) mclos) $ onFinish' False $ const $ do
+          -- the endpoint that waited for the responses is not needed any more after a restart (see 'teleport'), unless a job
+          -- needs it
+          liftIO $ atomically $ do
+            let dbr= getDBRef (kLocalClos sess clos) :: DBRef LocalClosure
+            mc <- readDBRef dbr
+            forM_ mc $ \c -> when (localJobs c > 0) $ addJobRef (-1) dbr
           msend conn $ toLazyByteString $ serialize (SLast $ ClosureData clos sess killClosureId sessionId0 mempty :: StreamData NodeMSG)
 
 
@@ -1030,6 +1012,8 @@ msend con bs = do
       n <- liftIO $ readIORef $ remoteNode con
       case n of
         Nothing -> error "connection closed by caller"
+        -- an HTTP client that went away is not called back: there is nobody to answer (see 'webSend')
+        Just node | "httpnode-" `isPrefixOf` nodeHost node -> return con
         Just node -> do
           r <- mconnect node
           tr "after reconnect"
@@ -1061,23 +1045,32 @@ msend con bs = do
 
       -- Just (HTTP2Node {})  -> webSend con bs
       -- Just (HTTPS2Node {}) -> webSend con bs
-      Just (HTTP2Node _ sock _ _) -> liftIO $ modifyMVar_ blocked (const $ do
+      Just (HTTP2Node _ sock _ _) -> liftIO $ (modifyMVar_ blocked (const $ do
             tr "HTTP2NODE SEND"
-            -- the headers of the response are still open: they are closed by the first thing that is not a header
-            closeHeadersUnless (BS.isPrefixOf "Set-Cookie:" bs) (idConn con') sock
-            SBSL.sendAll sock $ bs -- <> "\r\n"
+            -- nothing is written after the end of the response: it would be taken as part of the next one
+            open <- M.member (idConn con') <$> readIORef responses
+            when open $ do
+              -- the headers of the response are still open: they are closed by the first thing that is not a header
+              closeHeadersUnless (BS.isPrefixOf "Set-Cookie:" bs) (idConn con') sock
+              SBSL.sendAll sock $ bs -- <> "\r\n"
             TOD time _ <- getClockTime
-            return $ Just time)
+            return $ Just time))
+          -- the client went away: there is nobody to answer. The socket is released and what is left to send is dropped
+          -- (the next sends fail the same way); the node is removed when the connection ends (see 'listen')
+          `catch` \(e :: IOException) ->
+              if isResourceVanishedError e || ioeGetErrorType e == InvalidArgument then NS.close sock else throwIO e
 
       Just (HTTPS2Node ctx) -> liftIO $ modifyMVar_ blocked (const $ do
             tr "HTTPS2NODE SEND"
-            sendTLSData ctx $ bs -- <> "\r\n"
+            open <- M.member (idConn con') <$> readIORef responses
+            when open $ sendTLSData ctx $ bs -- <> "\r\n"
             TOD time _ <- getClockTime
             return $ Just time)
       Just (Node2Web sconn) -> do
         tr "NODE2WEB"
         liftIO $ WS.sendTextData sconn bs
       Just Self -> return ()
+      Nothing -> return ()    -- the HTTP client went away (see above): what is left to send is dropped
       _ -> error "msend out of connection context: use wormhole to connect"
 
 #else
@@ -1226,6 +1219,8 @@ mclose con = do
       let node = fromMaybe (error "mclose: no node") mnode
 
       delNodes [node]
+      -- the connection is not tracked any more by the timeout of idle connections
+      liftIO $ atomicModifyIORef' connectionList $ \cs -> (filter ((/= idConn con) . idConn) cs, ())
       liftIO $ withMVar (isBlocked con) $ const $ liftIO $ NS.close sock -- !> "SOCKET CLOSE"
     _ -> return ()
 #else
@@ -1804,7 +1799,7 @@ listen node@(Node _ port _ _) =  do
   -- ex <- exceptionPoint :: TransIO (BackPoint SomeException)
   -- setData ex
 
-  onException $ \(e :: SomeException) -> tttr e
+  onException $ \(e :: SomeException) -> ttr e
 
   mlog <-  listenNew (show port) conn <|> listenResponses :: TransIO (StreamData NodeMSG)
   execLog mlog
@@ -1860,8 +1855,13 @@ listenNew port conn' = do
   -- onException $ \(e :: SomeException) -> empty -- do get >>= liftIO . killBranch; empty
 
   (sock, addr) <- waitEvents $ NS.accept sock
+  -- a response is sent in several small writes (headers, chunks, the last chunk): without this the ones that follow the
+  -- first wait for its ACK, which a client that reuses the connection delays (40 ms)
+  liftIO $ NS.setSocketOption sock NS.NoDelay 1
   onException $ \e ->
-    if  isResourceVanishedError e
+    -- invalid argument: the reader was blocked on a socket that 'mclose' closed (e.g. at the end of an HTTP response).
+    -- It is the normal end of that connection: the handlers that follow must not run
+    if  isResourceVanishedError e || ioeGetErrorType e == InvalidArgument
        then do liftIO $ NS.close sock; empty
        else backtrack
   tr ("LISTENNEW",addr)
@@ -1938,6 +1938,9 @@ listenNew port conn' = do
 
       -- all requests are parsed here
       
+      -- the original thread reads the following requests of the connection, each one in its own thread. When it has
+      -- ended (the client closed its side) and no request is left, the connection is closed: no request will use it
+      onFinish' False $ const $ getSData >>= mclose
       httpHeaders@(HTTPHeaders (first@(method,uri, vers)) headers) <- cutBody firstLine headers  <|>   (parMany  cutHTTPRequest)
       tr ("NEW REQUEST",httpHeaders)
       setState httpHeaders
@@ -2076,13 +2079,16 @@ listenNew port conn' = do
 
               --cdata <- liftIO $ newIORef $ Just (HTTP2Node (PortNumber port) sock addr)
               conn <- getSData
-              liftIO $
+              closed <- liftIO $
                 atomicModifyIORef' (connData conn) $ \cdata -> case cdata of
-                  Just (Node2Node port _ addr) -> (Just $ HTTP2Node port sock addr httpHeaders, ())
-                  Just (HTTP2Node port _ addr _) -> (Just $ HTTP2Node port sock addr httpHeaders, ())
-                  Just (TLSNode2Node ctx) -> (Just $ HTTPS2Node ctx, ())
-                  Just (HTTPS2Node ctx) -> (Just $ HTTPS2Node ctx, ())
+                  Just (Node2Node port _ addr) -> (Just $ HTTP2Node port sock addr httpHeaders, False)
+                  Just (HTTP2Node port _ addr _) -> (Just $ HTTP2Node port sock addr httpHeaders, False)
+                  Just (TLSNode2Node ctx) -> (Just $ HTTPS2Node ctx, False)
+                  Just (HTTPS2Node ctx) -> (Just $ HTTPS2Node ctx, False)
+                  -- closed by 'mclose' at the end of a response: there is nothing to answer, and no resource is left
+                  Nothing -> (Nothing, True)
                   _ -> error $ "line 2258: " <> show cdata
+              when closed empty
               let name= "httpnode-" <> BC.unpack(if '#'  == BC.head s1
                    then BC.tail $ BC.dropWhile (/= '-')s1
                    else s1)
@@ -2110,6 +2116,11 @@ listenNew port conn' = do
               -- go inside them: the first thing sent that is not a header (or 'closeHeaders') ends them
               liftIO $ SBSL.sendAll sock $ "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n"
               liftIO $ atomicModifyIORef' openHeaders $ \hs -> (Set.insert (idConn conn) hs, ())
+              -- the response is ended by the first output of the computation that responds, when no thread of it is running (see
+              -- 'Transient.Move.Web'). A request that produces no output takes no charge of it: it is ended when no thread
+              -- remains in the computation of the request
+              liftIO $ atomicModifyIORef' responses $ \m -> (M.insert (idConn conn) Unanswered m, ())
+              onFinish' False $ const $ endResponse Unanswered conn
               return $ SMore $ ClosureData (ClosureId remoteClosure)  (SessionId s1)  (ClosureId thisClosure)  (SessionId s2)  [Fragment $ fixed $ lazyByteString requestString]
   where
 
@@ -2265,6 +2276,39 @@ closeHeaders con= do
   case c of
     Just (HTTP2Node _ sock _ _) -> liftIO $ closeHeadersUnless False (idConn con) sock
     _ -> return ()
+
+-- | Who ends an open response.
+data ResponseState
+  = Unanswered   -- ^ nothing has been sent: it is ended when no thread remains in the computation of the request
+  | Answering    -- ^ when the computation that responds has no running thread ('Transient.Move.Web')
+  | Streaming    -- ^ when its stream finishes ('Transient.Move.Web.mstream')
+  deriving Eq
+
+-- | The responses that have not ended, by connection.
+{-# NOINLINE responses #-}
+responses :: IORef (M.Map Int ResponseState)
+responses= unsafePerformIO $ newIORef M.empty
+
+-- | End the response of the connection, if it is open and in that state: the headers, if they are still open, and the last
+-- chunk. The connection stays open for the next request, unless the client asked to close it.
+endResponse :: ResponseState -> Connection -> TransIO ()
+endResponse state conn= do
+  let cid= idConn conn
+  close <- liftIO $ modifyMVar (isBlocked conn) $ \time -> do
+    mine <- atomicModifyIORef' responses $ \m ->
+              if M.lookup cid m == Just state then (M.delete cid m, True) else (m, False)
+    cdata <- readIORef $ connData conn
+    close <- if not mine then return False else
+      (case cdata of
+        Just (HTTP2Node _ sock _ (HTTPHeaders (_, _, vers) headers)) -> do
+          closeHeadersUnless False cid sock
+          SBSL.sendAll sock endChunk
+          return $ vers == http10 || lookup "Connection" headers == Just "close"
+        Just (HTTPS2Node ctx) -> sendTLSData ctx endChunk >> return False
+        _ -> return False)
+      `catch` \(_ :: IOException) -> return True
+    return (time, close)
+  when close $ mclose conn
 
 -- | If the headers of the response are open and the data to send is not a header (@isHeader@), ends them.
 closeHeadersUnless :: Bool -> Int -> NS.Socket -> IO ()
@@ -2621,7 +2665,13 @@ isWebSocketsReq =
     . filter ((==  "Sec-WebSocket-Key") . fst)
 
 
-getFirstLine = (,,) <$> getMethod <*> (BS.toStrict <$> getUri) <*> getVers
+-- the fields are read in sequence and not with the applicative: each `<*>` keeps the bookkeeping of the log of its terms, and
+-- the reader of a connection that serves requests one after another parses the headers of every request
+getFirstLine = do
+    method <- getMethod
+    uri    <- BS.toStrict <$> getUri
+    vers   <- getVers
+    return (method, uri, vers)
   where
     getMethod = parseString
 
@@ -2647,7 +2697,10 @@ parsePostUrlEncoded = do
 
 getHeaders = manyTill paramPair (string "\r\n\r\n") :: TransIO NWS.Headers -- !>  (method, uri, vers)
   where
-    paramPair = (,) <$> (mk <$> getParam) <*> getParamValue
+    paramPair = do
+      name  <- mk <$> getParam
+      value <- getParamValue
+      return (name, value)
 
     getParam = do
       dropSpaces
@@ -2774,23 +2827,27 @@ addNodes nodes = liftIO $ do
   -- the local node should be the first
   tr "addNodes"
   nodes' <- mapM fixNode nodes
-  atomically $ do
+  merges <- atomically $ do
     prevnodes <- readTVar nodeList
-    newnodes  <- insert [] nodes' prevnodes
+    (newnodes, merges) <- insert [] [] nodes' prevnodes
     writeTVar nodeList  newnodes
+    return merges
+  -- the pools of connections are merged once the transaction is committed: a transaction can be aborted and restarted at any
+  -- moment, and if that happens inside the 'modifyMVar' the pool is left empty for ever and everyone waits for it
+  sequence_ merges
   where
     -- existing  newnotprocessed prevnodesnotprocessed
-    insert ins  nodes []= return $ reverse ins ++  nodes
-    insert ins  nodes (node':prevnodes)= do
+    insert ins  merges nodes []= return (reverse ins ++  nodes, merges)
+    insert ins  merges nodes (node':prevnodes)= do
       case filter (==node') nodes of
-        [] ->  insert (node':ins)  nodes prevnodes
+        [] ->  insert (node':ins)  merges nodes prevnodes
         [node] -> do
           let mixservices = nub $ nodeServices node ++ nodeServices node'
           let newnode= node'{nodeServices = mixservices}
-          unsafeIOToSTM $ do
-            cs' <- if isJust (connection node) then readMVar $ fromJust $ connection node else return []
-            modifyMVar (fromJust $ connection newnode) $ \cs -> return (cs' ++ cs, ())
-          insert (newnode:ins) (nodes \\ [node]) prevnodes
+          let merge= do
+                cs' <- if isJust (connection node) then readMVar $ fromJust $ connection node else return []
+                modifyMVar (fromJust $ connection newnode) $ \cs -> return (cs' ++ cs, ())
+          insert (newnode:ins) (merge:merges) (nodes \\ [node]) prevnodes
 
 delNodes nodes = liftIO $ do
   tr "delNodes"

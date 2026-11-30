@@ -17,6 +17,7 @@ module Transient.Move.Web
     followup,
     output,
     moutput,
+    mstream,
     publish,
     publishn,
     published,
@@ -221,8 +222,10 @@ minput (ident :: String) msg' = onAll $ sandboxData (ofType :: ClosToRespond) $ 
         -- publish immediately if we're inside a publish block
         Publishing visible keys <- tryState  <|> return (Publishing True [])
         let idata = InputData ident msgdat httpreqsess
+        -- the same endpoint of the same session is published once, however many times the execution passes through it
+        let sameEndpoint d = idInput d == ident && requrl (hTTPReq d) == requrl httpreqsess
         liftIO $ mapM_ (\k -> atomicModifyIORef rpublished $ \map ->
-            (let idatas = idata : fromMaybe [] (M.lookup k map) in M.insert k idatas map, ())) keys
+            (M.alter (Just . (idata :) . filter (not . sameEndpoint) . fromMaybe []) k map, ())) keys
         connected visible log  idSession conn closLocal  httpreq -- <|> commandLine conn log httpreq
 
 
@@ -249,11 +252,14 @@ minput (ident :: String) msg' = onAll $ sandboxData (ofType :: ClosToRespond) $ 
 
 
               _ -> do
+                endWithResponse conn
                 sendCookies conn
-                when (visible && not (recover log)) $ do
-                  let tosend = str "{ \"msg\":" <>  msg <> str ", \"req\":" <> encode httpreq <> str "}"
-                  let l = fromIntegral $ BS.length tosend
-                  msend conn $ toHex l <> str "\r\n" <> tosend <> "\r\n"
+                -- A replay does not send the description. But a request is waiting for it when there is an open response and
+                -- nothing is left to replay, even if the continuation that serves it was created by a replay (after a restart)
+                -- and keeps the 'recover' flag
+                waiting <- liftIO $ M.member (idConn conn) <$> readIORef responses
+                when (visible && (not (recover log) || waiting && null (restLog log))) $ do
+                  msend conn $ jsonChunk $ str "{ \"msg\":" <>  msg <> str ", \"req\":" <> encode httpreq <> str "}"
                 tr "after msend"
                 endpointEtc
                 r <- readResponse
@@ -295,7 +301,9 @@ minput (ident :: String) msg' = onAll $ sandboxData (ofType :: ClosToRespond) $ 
 
       merge = M.unionWithKey combine
       combine :: TypeRep -> SData -> SData -> SData
-      combine t x y | t == typeOf (ofType :: Connection) = x
+      -- the response goes to the connection of the request that arrives, not to the one stored with the session, which is
+      -- the one of a previous request
+      combine t x y | t == typeOf (ofType :: Connection) = y
                     | t == typeOf (ofType :: PrevClos) = 
                            let pc= unsafeCoerce y
                            in unsafeCoerce  $ pc{pnewSession= Just $ fst . getSessClosure $ prevDBRef $ unsafeCoerce x} 
@@ -550,14 +558,63 @@ output = sendFragment . encode
 moutput :: ToJSON a => a -> Cloud ()
 moutput = local . output
 
+-- | The stream of each browser session (the key is the name of its node, @httpnode-\<session\>@).
+{-# NOINLINE sessionStreams #-}
+sessionStreams :: IORef (M.Map String Connection)
+sessionStreams= unsafePerformIO $ newIORef M.empty
+
+-- | The response of the request in which this runs is a stream: it is not ended when there is no more work to do for the
+-- request, but when the computation of the stream finishes (no threads nor listeners remain in it). Every other response
+-- ends by itself. A browser session has one stream: a new one ends the previous.
+--
+-- >  enterBid <|> mstream (local streamBids)
+-- >  where
+-- >  streamBids = do bid <- getMailbox; output bid
+--
+-- The client receives each message when it is sent (with @curl@, use @-N@ if its output is not a terminal).
+mstream :: Cloud a -> Cloud a
+mstream stream = do
+  local $ do
+    conn <- tryState
+    log <- getLog
+    when (not $ recover log) $ do
+      node <- liftIO $ readIORef $ remoteNode conn
+      previous <- liftIO $ do
+        atomicModifyIORef' responses $ \m -> (M.adjust (const Streaming) (idConn conn) m, ())
+        atomicModifyIORef' sessionStreams $ \m -> case node of
+          Just n  -> (M.insert (nodeHost n) conn m, M.lookup (nodeHost n) m)
+          Nothing -> (m, Nothing)
+      forM_ previous $ \p -> when (idConn p /= idConn conn) $ endResponse Streaming p
+      -- in a thread of its own: the finish must see only the stream, not the listeners of the other alternatives
+      onFinish $ const $ endResponse Streaming conn
+  stream
+
 -- | Send a raw JSON fragment over the current chunked HTTP connection.
 -- Resolves the live browser connection via 'ensureWebConn' before sending.
 sendFragment :: BS.ByteString -> TransIO ()
 sendFragment tosend = do
   conn <- tryState
-  let l = fromIntegral $ BS.length tosend
   conn' <- ensureWebConn conn
-  msend conn' $ toHex l <> "\r\n" <> tosend <> "\r\n"
+  endWithResponse conn'
+  msend conn' $ jsonChunk tosend
+
+-- | The first output of the computation that responds to a request takes the charge of ending the response: it ends when
+-- no thread of that computation is running. A thread that only waits (the next 'minput', for example) does not count, so a
+-- chain of 'minput's ends each response, and the alternatives share one response. The next request starts again
+-- ('minput' removes the mark when it receives it).
+endWithResponse :: Connection -> TransIO ()
+endWithResponse conn= do
+  mark <- getRData :: TransIO (Maybe InitSendSequence)
+  when (isNothing mark) $ do
+    liftIO $ atomicModifyIORef' responses $ \m ->
+      (M.adjust (\s -> if s == Unanswered then Answering else s) (idConn conn) m, ())
+    onWaitThreads $ const $ endResponse Answering conn
+    setRState InitSendSequence
+
+-- | A chunk of the response with one JSON value. The value ends with a line feed: a client that reads the response as a
+-- stream (the browser does) does not see where a chunk ends, so two numbers sent one after the other would be read as one.
+jsonChunk :: BS.ByteString -> BS.ByteString
+jsonChunk tosend= let line= tosend <> "\n" in toHex (fromIntegral $ BS.length line) <> "\r\n" <> line <> "\r\n"
 
 
 

@@ -133,6 +133,7 @@ jobWith scoped mname  =  local  $ sandboxData (ofType:: PrevClos) $ do
 jobRemove :: Job -> TransIO ()
 jobRemove job= do
       liftIO $ atomically $ delJob job
+      releaseJobEndpoint job
       delState job
 
 

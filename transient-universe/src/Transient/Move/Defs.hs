@@ -605,7 +605,7 @@ getCookie name= do
   tr ("getCookie HTTP HEADERS",headers)
   let receivedCookie= lookup "Cookie" headers
 
-  liftIO $ print ("cookie", receivedCookie)
+  tr ("cookie", receivedCookie)
   case receivedCookie of
     Just str->  (withParseString (BS.fromStrict str) search) <|> return Nothing
     Nothing -> return Nothing
@@ -617,6 +617,6 @@ getCookie name= do
                 dropSpaces
                 name' <- tTakeWhile' (/='=')
                 val <- tTakeWhile' (/=';')
-                liftIO $ print (name',val)
+                tr (name',val)
                 if name'== name then return $ Just $ BS.toStrict val else search
 

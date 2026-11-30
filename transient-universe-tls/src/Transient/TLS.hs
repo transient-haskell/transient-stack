@@ -94,8 +94,8 @@ maybeTLSServerHandshake certpath keypath sock input= do
              -- modifyState $ \(Just c) -> Just  c{connData= Just $ TLSNode2Node $ unsafeCoerce ctx}
              conn <- getSData <|> error "TLS: no socket connection"
              liftIO $ writeIORef (connData conn) $  Just $ TLSNode2Node $ unsafeCoerce ctx 
-             modify $ \s -> s{ parseContext=ParseContext (TLS.recvData ctx >>= return . SMore . BL8.fromStrict)
-                               "" (unsafePerformIO $ newIORef False)}
+             tctx <- makeParseContextFromStream $ BL8.fromStrict <$> TLS.recvData ctx
+             modify $ \s -> s{ parseContext= tctx }
              onException $ \(e:: SomeException) -> liftIO $ TLS.contextClose ctx
    else return ()
 

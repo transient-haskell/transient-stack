@@ -49,7 +49,22 @@ import Data.Typeable
 setParseStream :: (TransMonad m,MonadIO m) =>  TransIO (StreamData BS.ByteString) -> m ()
 setParseStream iox=  do
    done <- liftIO $ newIORef False
-   modify $ \s -> s{execMode=Serial,parseContext= ParseContext iox "" done} -- (let io=unsafePerformIO $ newIORef False in io `seq` io)} -- setState $ ParseContext iox ""
+   str <- liftIO $ streamOf iox done
+   modify $ \s -> s{execMode=Serial,parseContext= ParseContext iox str done} -- (let io=unsafePerformIO $ newIORef False in io `seq` io)} -- setState $ ParseContext iox ""
+
+-- | The lazy stream of what the source gives: it is read when the parser reaches the end of what it already has.
+streamOf :: TransIO (StreamData BS.ByteString) -> IORef Bool -> IO BS.ByteString
+streamOf readMore done = loop
+  where
+  loop = unsafeInterleaveIO $ do
+    d <- readIORef done
+    if d then return mempty else do
+      (mr,_) <- runTransient readMore
+      case mr of
+        Just (SMore r) -> (r <>) `liftM` loop
+        Just (SLast r) -> do writeIORef done True; return r
+        Just SDone     -> do writeIORef done True; return mempty
+        Nothing        -> return mempty
 
 
 -- | set a string to be parsed
@@ -182,10 +197,11 @@ manyTill= chainManyTill (:)
 -- | like `manyTill` with an adittional parmeter that define how the fragments are chained
 chainManyTill op p end= scan
       where
+      -- not with `op <$> p <*> scan`: every element would nest another node of the applicative, with its own bookkeeping of
+      -- the log, and the reader of a connection that parses the headers of every request would keep all of it
       scan  = do { end ; return mempty }
             <|>
-              op <$> p <*> scan
-              -- do{ x <- p; xs <- scan; return (x `op` xs) }
+              do{ x <- p; xs <- scan; return (x `op` xs) }
 
 
 
@@ -309,35 +325,18 @@ withGetParseString ::   (BS.ByteString -> TransIO (a,BS.ByteString)) -> TransIO 
 withGetParseString parser=  transient $ do
     ParseContext readMore s done <- gets parseContext
 
-    let loop = unsafeInterleaveIO $ do
-          r <-readIORef done
-          if r  then do
-              tr "DONE in withGetParseString" 
-              return mempty else do
-            (mr,_) <- runTransient readMore
-            tr ("READMORE1",mr)
-            case mr of
-              Nothing -> mempty
-              Just(SMore r) ->  return r <> do
-                                              d <- readIORef done
-                                              if d then mempty else loop
-
-              Just(SLast r) -> do  writeIORef done True ; return r
-              Just SDone -> do  writeIORef done True ; return mempty  -- !> "withGetParseString SDONE" 
-
-    -- str <-  liftIO $ (s <> ) `liftM`  loop
-    str <- liftIO $ return s <> loop
-    -- tr ("giveParseString",if BS.null str then "null str" else BS.take 3 str)
-
-    -- when (BS.null str) $ error $ "withGetParseString: null parse string" 
-
-    mr <- runTrans $ parser str
+    mr <- runTrans $ parser s
     case mr of
                   Nothing -> return Nothing    --  !> "NOTHING"
                   Just (v,str') -> do
-            -- when (not $ BS.null str') $  
-                        liftIO $ writeIORef done False
-                        modify $ \s-> s{parseContext= ParseContext readMore str' done}
+                        -- the source signalled the end of a message while the parser was consuming: the context is
+                        -- re-armed, and the source is read again for what follows that boundary. Only then, not in
+                        -- every operation: each extra layer of the stream is copied in every read of a long connection
+                        ended <- liftIO $ readIORef done
+                        str'' <- if ended then liftIO $ do writeIORef done False
+                                                           (str' <>) `liftM` streamOf readMore done
+                                 else return str'
+                        modify $ \s-> s{parseContext= ParseContext readMore str'' done}
                         return $ Just v
 
 
@@ -347,18 +346,9 @@ withGetParseString parser=  transient $ do
 -- hang the computation. Use instead `getParseBuffer` in that case.
 giveParseString :: TransIO BS.ByteString
 giveParseString= noTrans $ do
-   ParseContext readMore s done<- gets parseContext -- getData `onNothing` error "parser: no context"
+   ParseContext _ s _ <- gets parseContext -- getData `onNothing` error "parser: no context"
                                 --  :: StateIO (ParseContext BS.ByteString)  -- change to strict BS
-
-   let loop = unsafeInterleaveIO $ do
-           (mr,_) <-  runTransient readMore
-
-           case mr of
-            Nothing -> mempty
-            Just(SMore r) ->  (r <>) `liftM` loop
-            Just(SLast r) ->  (r <>) `liftM` loop
-            Just SDone -> return mempty
-   liftIO $ (s <> ) `liftM` loop
+   return s
 
 -- | drop from the stream until a condition is met
 tDropUntil cond= withGetParseString $ \s -> f s

@@ -179,7 +179,9 @@ data FragmentType= Fragment{unFragment :: LogB} | Collect [LogB]
 
 -- | The log of the execution: whether it is being recovered, the part written since the last closure, the
 -- segments that remain to be replayed and the hash of the path ('hashClosure').
-data Log  = Log{ recover :: Bool , partLog :: LogB, restLog :: [FragmentType],  hashClosure :: Int}
+-- 'hashClosure' is strict: a lazy 'hashStep' captures the log it steps from, and that one the previous one, so a computation
+-- that lives long (the reader of a connection that serves requests one after another) keeps all its logs while nobody reads the hash
+data Log  = Log{ recover :: Bool , partLog :: LogB, restLog :: [FragmentType],  hashClosure :: !Int}
 
 emptyLog :: Log
 emptyLog= Log False (LogB []) []  0

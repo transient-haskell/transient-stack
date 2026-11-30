@@ -1,5 +1,5 @@
 -- packages: */*.cabal
-packages: transient/transient.cabal transient-universe/transient-universe.cabal
+packages: transient/transient.cabal transient-universe/transient-universe.cabal transient-universe-tls/transient-universe-tls.cabal
 
 profiling: False
 library-profiling: False

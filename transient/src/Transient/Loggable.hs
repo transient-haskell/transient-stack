@@ -33,6 +33,9 @@ import Data.Text.Encoding.Error (lenientDecode)
 import Data.Char (ord, chr)
 import Data.List (intersperse)
 import Data.Proxy
+import Data.Fixed (Fixed(MkFixed))
+import Data.Time.Clock (UTCTime, nominalDiffTimeToSeconds, secondsToNominalDiffTime)
+import Data.Time.Clock.POSIX (utcTimeToPOSIXSeconds, posixSecondsToUTCTime)
 
 {- | Values that can be serialised to\/from the Transient log format.
 
@@ -117,6 +120,12 @@ instance Loggable Bool where
 instance Loggable Int
 
 instance Loggable Integer
+
+-- | A time is logged as the picoseconds since the epoch, an 'Integer'. The default instance (through 'Show' and 'Read')
+-- would write @2026-11-21 17:37:10.743199005 UTC@, whose spaces and colons are separators of the log.
+instance Loggable UTCTime where
+  serialize t= let MkFixed ps= nominalDiffTimeToSeconds $ utcTimeToPOSIXSeconds t in serialize ps
+  deserialize= posixSecondsToUTCTime . secondsToNominalDiffTime . MkFixed <$> deserialize
 
 
 -- | Lists are written as a JSON array whose elements are written with their own 'serialize' (the strings, as JSON

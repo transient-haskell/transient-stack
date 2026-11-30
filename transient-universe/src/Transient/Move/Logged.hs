@@ -144,7 +144,13 @@ receive1  isTeleport lc = do
           _ -> return 1
       when (visits <= 1) $ do
         cleanEVar ev
-        liftIO $ writeResource lc{localEvar = Nothing}
+        -- the closure has no subscription any more: the next visit (the next iteration of a loop that goes through this point
+        -- again) subscribes again. It is the stored closure that changes, not a copy of it: `writeResource` writes the
+        -- persistent storage and not the cache that `readDBRef` reads
+        liftIO $ atomically $ do
+          let dbr= getDBRef (keyResource lc) :: DBRef LocalClosure
+          cur <- readDBRef dbr
+          forM_ cur $ \c -> writeDBRef dbr c {localEvar = Nothing}
       -- the finish of the called node ('notifyCallingNode') carries no log: there is nothing to continue with
       when (null logs) empty
       let conn' = fromMaybe (error "receive1: no connection") $ unsafeCoerce $ M.lookup (typeOf (ofType :: Connection))  map
@@ -243,13 +249,13 @@ Endpoints can be continued by messages written to their 'EVar'.  The name is
 stable across nodes that share the same code base, so distributed peer nodes
 refer to the same continuation by the same identifier.
 -}
-endpoint maybeName= endpoint1 False maybeName <|> (tttr "escape" >> empty)
+endpoint maybeName= endpoint1 False maybeName <|> (tr "escape" >> empty)
 
 -- | An endpoint that can be invoked after a restart, as the one of a request ('Transient.Move.Web.minput'): when it is
 -- created, it counts as a job that never ends, so that its closure and the path to it are stored (see 'addJobRef').
 -- After a restart the closure is read from the files, already counted.
 endpointPinned :: Maybe BSS.ByteString -> TransIO ()
-endpointPinned maybeName= endpoint1 True maybeName <|> (tttr "escape" >> empty)
+endpointPinned maybeName= endpoint1 True maybeName <|> (tr "escape" >> empty)
 
 endpoint1 :: Bool -> Maybe BSS.ByteString  -> TransIO ()
 endpoint1 pin maybeName = do
@@ -267,10 +273,10 @@ endpoint1 pin maybeName = do
 
   mr <- liftIO $ atomically $ readDBRef dblocalclos
  
-  closure <- do
-      case mr of
+  -- the endpoints of the concurrent visits of the same point of the program (the iterations of a `for` that calls
+  -- `runAt`) have the same name: the first one creates the closure, the others visit it
+  let attach mr = case mr of
         Just locClos@LocalClosure {..} -> do
-          tr "found dblocalclos"
           let newLog =
                       if  recover  then localLog               -- unaltered
                       else if  iscollect  then  Collect $ partLog:
@@ -279,9 +285,11 @@ endpoint1 pin maybeName = do
                           Fragment rest -> [rest]
                           other -> error $ "teleport, collect mismatch: " <> show other
                       else Fragment partLog                    -- only the current and remove the previous
+          -- the endpoint is active: it keeps its subscription, but the response to send is the one of this visit
+          let revisit = not (nullLog partLog) && isJust localEvar && not recover
           closure <- if nullLog partLog then return locClos     -- two consecutive endpoints: it is reused
-            else if isJust localEvar && not recover             -- the endpoint is active: it keeps its subscription, but
-              then return $ locClos {localLog = newLog, localVisits = localVisits + 1}  -- the response to send is the one of this visit
+            else if revisit
+              then return $ locClos {localLog = newLog, localVisits = localVisits + 1}
             else do 
               ev <-  newEVar 
               return locClos {localEvar = Just ev, localCont = Just cont, localLog = newLog}
@@ -293,20 +301,25 @@ endpoint1 pin maybeName = do
           -- goes on with its own event variable and continuation, but they are not registered.
           let stored = if recover && isJust localCont then closure {localEvar = localEvar, localCont = localCont} else closure
           -- the counters are the current ones: a job could have counted this closure since it was read
+          -- the visits are counted on the current closure, not on the copy that was read: visits that overlap would lose counts,
+          -- and the subscription would be removed by the last message of the first one while the others are still expected
+          -- a pinned endpoint that subscribes again (not in a replay, where the count is the one that was stored) is needed
+          -- again: see the unpin in 'receive1'
+          let newSub = not (nullLog partLog) && not revisit && not recover
           liftIO $ atomically $ do
             cur <- readDBRef dblocalclos
             writeDBRef dblocalclos $ case cur of
-              Just LocalClosure{localJobs= j} -> stored{localJobs= j}
-              Nothing                         -> stored
+              Just LocalClosure{localJobs= j, localVisits= v} -> stored{localJobs= j, localVisits= if revisit then v + 1 else localVisits}
+              Nothing                                         -> stored
+            when (pin && newSub) $ addJobRef 1 dblocalclos
           
           liftIO $ tryPutMVar localMvar ()   -- getClosurelog blocks on the MVar, so we need to release it here when it has been restored
 
-          return  closure
+          return (Just locClos, closure)
         _ -> do
       
           mv <- liftIO  newEmptyMVar
           ev <-  newEVar -- if isNothing ctr then runTrans newEVar else return Nothing
-          tr ("createEVar",closName)
           -- the first teleport of a runAt in the called side: remember who called, to respond after a restart
           mconn :: Maybe Connection <- getData
           mcaller <- case mconn of
@@ -337,10 +350,22 @@ endpoint1 pin maybeName = do
           setState (PrevClos dblocalclos Nothing True isapp iscollect :: PrevClos)
 
 
-          liftIO $ atomically $ writeDBRef dblocalclos closure >> when pin (addJobRef 1 dblocalclos)
-          liftIO $ tryPutMVar (localMvar closure) ()   -- getClosurelog blocks on the MVar, so we need to release it here when it has been restored
+          -- the check and the write are one transaction: if another visit created the closure first, this one visits it
+          lost <- liftIO $ atomically $ do
+            cur <- readDBRef dblocalclos
+            case cur of
+              Nothing    -> do writeDBRef dblocalclos closure
+                               when pin (addJobRef 1 dblocalclos)
+                               return Nothing
+              Just other -> return (Just other)
+          case lost of
+            Just other -> attach (Just other)
+            Nothing -> do
+              liftIO $ tryPutMVar (localMvar closure) ()   -- getClosurelog blocks on the MVar, so we need to release it here when it has been restored
+              return (Nothing, closure)
 
-          return  closure
+  -- `visited` is the closure that this visit found, if it was not the one that created it
+  (visited, closure) <- attach mr
 
   conn <- tryState <|> error "endpoint: No connection" :: TransIO Connection
 
@@ -398,7 +423,7 @@ endpoint1 pin maybeName = do
 
   -- an active endpoint that is visited again by a run (not a replay) keeps its single subscription: another one would
   -- run its continuation twice for each message. The visit is counted in 'localVisits'
-  let reused = not recover && maybe False (\lc' -> not (nullLog partLog) && isJust (localEvar lc')) mr
+  let reused = not recover && maybe False (\lc' -> not (nullLog partLog) && isJust (localEvar lc')) visited
   (if reused then empty else receive1 (isNothing maybeName) closure) <|> void injectNextSegment
   log <- getLog
   return ()
@@ -498,9 +523,11 @@ logged' compact mx =  sandboxDataCond handle $ do
 
     -- an applicative term (the logged statement that set isApplicativ) is compacted to its value
     -- relative to the closure previous to the term (see logit): its internal closures are not part of the path
+    -- the session that the term started (see 'initSession') is kept: what follows the term, as the next endpoint, belongs
+    -- to the session that the browser got in the cookie
     handle (Just mnow) (Just mprev)
-      | isApplicativ mnow && not (isApplicativ mprev) = Just mprev
-      | compact = Just mprev
+      | isApplicativ mnow && not (isApplicativ mprev) = Just mprev{pnewSession= pnewSession mprev <|> pnewSession mnow}
+      | compact = Just mprev{pnewSession= pnewSession mprev <|> pnewSession mnow}
     handle (Just mnow) (Just mprev) = Just (PrevClos (prevDBRef mnow) (pnewSession mnow)
                                            ( preservePath mnow || preservePath mprev)
                                            (isApplicativ mprev)  -- set by logit only within an applicative term
