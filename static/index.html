@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <title>Transient JS Request Console</title>
+  <title>JS Request Console</title>
   <style>
     body {
       font-family: sans-serif;
@@ -30,7 +30,12 @@
       align-items: center;
       min-height: 1.6em;
     }
+    /* a card with responses hanging from it can hide all of them: its branch */
+    .branch-btn { visibility: hidden; border: none; background: none; cursor: pointer; padding: 0 4px 0 0; color: #555; }
+    .endpoint-item.has-branch > .endpoint-header .branch-btn { visibility: visible; }
+    .endpoint-item.collapsed > :not(.endpoint-header) { display: none !important; }
     .endpoint-title {
+      margin-right: auto;
       font-weight: bold;
       cursor: default;
     }
@@ -68,21 +73,6 @@
     .endpoint-section.visible {
       display: block;
     }
-    .msg-section {
-      white-space: pre-wrap;
-      font-family: monospace;
-      font-size: 0.85rem;
-    }
-    .curl-section {
-      white-space: pre-wrap;
-      font-family: monospace;
-      font-size: 0.85rem;
-      background: #2d2d2d;
-      color: #f0f0f0;
-      padding: 8px;
-      border-radius: 4px;
-      overflow-x: auto;
-    }
     .wallet-card {
       border: 1px solid #ccc;
       border-radius: 4px;
@@ -104,11 +94,17 @@
   </style>
 </head>
 <body>
-  <h1>Transient JS Request Console</h1>
+  <h1>JS Request Console</h1>
   <div id="root"></div>
 
-  <script src="handlers.js"></script>
+
+  <!-- <script src="./cardano_serialization_lib.umd.js"></script> -->
+
+  <script  src="./file/handlers.js"></script>
   <script>
+
+
+
     // ============================================================
     // Función genérica: rellena un template de body con varValues
     // ============================================================
@@ -120,21 +116,17 @@
         typeof template === "string" ||
         typeof template === "boolean"
       ) {
-        // Si existe varValues.body, se usa. Si no, se deja el default.
+        // Si es string, tratamos como plantilla con $var
+        if (typeof template === "string") {
+          const obj = varValues; // vars ya viene como objeto; no es array JSON aquí
+          return template.replace(/\$([a-zA-Z_]\w*)/g, (_, key) => obj[key] ?? `$${key}`);
+        }
+        // primitivos no-string mantienen el hack old-school de body
         if (Object.prototype.hasOwnProperty.call(varValues, "body")) {
           return varValues.body;
         }
-        // Sustituir $var en strings (ej. URLs con $int, $string, etc.)
-        if (typeof template === "string") {
-          return template.replace(/\$(\w+)/g, (match, varName) => {
-            if (Object.prototype.hasOwnProperty.call(varValues, varName)) {
-              return String(varValues[varName]);
-            }
-            return match;
-          });
-        }
-        return template;
       }
+
 
       // Arrays
       if (Array.isArray(template)) {
@@ -156,360 +148,630 @@
         return result;
       }
 
-      return template;
     }
 
     // ============================================================
-    // Generar comando curl a partir de req
+    // Leer inputs actuales y generar comando curl (preview / copia)
     // ============================================================
-    function generateCurl(req) {
-      if (!req || !req.requrl) return "# no request data";
-      const method = req.reqtype || "GET";
-      const url = req.requrl;
-      let parts = ["curl"];
-      if (method !== "GET") parts.push("-X " + method);
-      parts.push('"' + url + '"');
-      if (req.reqheaders) {
+    function getCurrentCurl(item) {
+      const req = item._req;
+      if (!req) return '';
+      const method = req.reqtype || 'GET';
+      const vars = item._vars || {};
+      const hasVars = Object.keys(vars).length > 0;
+
+      var currentVars = {};
+      if (hasVars) {
+        Object.keys(vars).forEach(function (name) {
+          var input = item._varInputIds && document.getElementById(item._varInputIds[name]);
+          if (input) {
+            if (input.type === 'number') currentVars[name] = input.value === '' ? null : Number(input.value);
+            else if (input.type === 'checkbox') currentVars[name] = input.checked;
+            else currentVars[name] = input.value;
+          }
+        });
+      }
+
+      var body = undefined;
+      var isPrim = method !== 'GET' && req.reqbody !== null && req.reqbody !== undefined &&
+        (typeof req.reqbody === 'number' || typeof req.reqbody === 'string' || typeof req.reqbody === 'boolean');
+      var isObj = method !== 'GET' && req.reqbody && typeof req.reqbody === 'object' && !Array.isArray(req.reqbody);
+
+      if (isPrim) {
+        var bodyInput = item._bodyInputId && document.getElementById(item._bodyInputId);
+        if (bodyInput) {
+          if (bodyInput.type === 'number') body = bodyInput.value === '' ? null : Number(bodyInput.value);
+          else if (bodyInput.type === 'checkbox') body = bodyInput.checked;
+          else body = bodyInput.value;
+        }
+      } else if (isObj) {
+        body = {};
+        var b = req.reqbody;
+        for (var k in b) {
+          if (!Object.prototype.hasOwnProperty.call(b, k)) continue;
+          body[k] = b[k];
+          var inp = item._bodyFieldIds && document.getElementById(item._bodyFieldIds[k]);
+          if (inp) {
+            if (inp.type === 'number') body[k] = inp.value === '' ? null : Number(inp.value);
+            else if (inp.type === 'checkbox') body[k] = inp.checked;
+            else body[k] = inp.value;
+          }
+        }
+      }
+
+      var finalUrl = hasVars ? fillBodyWithValues(req.requrl, currentVars) : req.requrl;
+      var fullUrl = finalUrl;
+      if (finalUrl.indexOf('http') !== 0 && finalUrl.indexOf('/') === 0) {
+        fullUrl = window.location.origin + finalUrl;
+      }
+
+      var cmd = 'curl -X ' + method;
+      cmd += ' \\\n  -H \'Content-Type: application/json\'';
+
+      var rawHdrs = item._headersTa ? item._headersTa.value : req.reqheaders;
+      if (rawHdrs) {
         try {
-          const h = typeof req.reqheaders === "string" ? JSON.parse(req.reqheaders) : req.reqheaders;
-          Object.entries(h).forEach(([k, v]) => parts.push('-H "' + k + ": " + v + '"'));
-        } catch(e) {}
+          var hdrs = typeof rawHdrs === 'string' ? JSON.parse(rawHdrs) : rawHdrs;
+          for (var hk in hdrs) {
+            if (!Object.prototype.hasOwnProperty.call(hdrs, hk)) continue;
+            cmd += ' \\\n  -H \'' + hk + ': ' + hdrs[hk] + '\'';
+          }
+        } catch (e) {}
       }
-      if (method !== "GET" && req.reqbody != null && req.reqbody !== undefined) {
-        const body = typeof req.reqbody === "string" ? req.reqbody : JSON.stringify(req.reqbody);
-        parts.push("-d '" + body + "'");
+
+      if (document.cookie) {
+        cmd += ' \\\n  -H \'Cookie: ' + document.cookie + '\'';
       }
-      return parts.join(" ");
+
+      if (body !== undefined && body !== null && method !== 'GET') {
+        try {
+          var bodyStr = typeof body === 'string' ? body : JSON.stringify(body);
+          cmd += ' \\\n  -d \'' + bodyStr.replace(/'/g, '\'\\\'\'') + '\'';
+        } catch (e) {}
+      }
+
+      cmd += ' \\\n  \'' + fullUrl + '\'';
+      return cmd;
+    }
+
+    // ============================================================
+    // curl helper
+    // ============================================================
+    function appendCurlToDiv(div, method, url, body, headersTa) {
+      // console.log("CURL building for", method, url, "body type:", typeof body);
+      let cmd = `curl -X ${method}`;
+      cmd += ` \\\n  -H 'Content-Type: application/json'`;
+
+      const rawHdrs = headersTa ? (headersTa.value || headersTa) : null;
+      if (rawHdrs) {
+        try {
+          const hdrs = typeof rawHdrs === 'string' ? JSON.parse(rawHdrs) : rawHdrs;
+          for (const [k, v] of Object.entries(hdrs)) {
+            cmd += ` \\\n  -H '${k}: ${v}'`;
+          }
+        } catch (e) { console.warn("headers parse failed", e); }
+      }
+
+      if (document.cookie) {
+        cmd += ` \\\n  -H 'Cookie: ${document.cookie}'`;
+      }
+
+      if (body !== undefined && body !== null && method !== 'GET') {
+        try {
+          const s = typeof body === 'string' ? body : JSON.stringify(body);
+          cmd += ` \\\n  -d '${s.replace(/'/g, "'\\''")}'`;
+        } catch (e) {
+          console.error("JSON.stringify body failed", e, body);
+          cmd += ` \\\n  -d '{"error":"could not stringify body"}'`;
+        }
+      }
+
+      cmd += ` \\\n  '${url}'`;
+
+      var pre = document.createElement('pre');
+      pre.style.cssText = 'background:#2d2d2d;color:#f8f8f2;padding:8px;border-radius:4px;overflow-x:auto;font-size:11px;cursor:pointer;margin:8px 0;white-space:pre-wrap;word-break:break-all;border:3px solid #ff6600;';
+      pre.textContent = cmd;
+      pre.title = 'Click to copy';
+      pre.onclick = function () {
+        navigator.clipboard.writeText(pre.textContent).then(function () {
+          pre.style.background = '#1a4a1a';
+          setTimeout(function () { pre.style.background = '#2d2d2d'; }, 600);
+        }).catch(function () {});
+      };
+      div.textContent = ''; // limpiar antes (ej. quitar preview)
+      div.prepend(pre);
+      // console.log("CURL block inserted. div children:", div.children.length, "pre visible:", pre.offsetHeight > 0);
     }
 
     // ============================================================
     // Render principal
     // ============================================================
-    const renderItem = (item, container) => {
-      console.log("renderItem item =", item, "isArray?", Array.isArray(item));
 
-      // --- wrapper ---
-      const wrapper = document.createElement("div");
-      wrapper.className = "endpoint-item";
+// The server sends each message (a `minput` description, an `moutput` value) as a chunk, but the browser may deliver several
+// chunks in one read, or one chunk in several reads. So the body is read as a sequence of JSON values, one after the other:
+// objects, arrays, strings and, separated by blanks, numbers and literals. The value that is not complete stays for the
+// next read.
+function splitJSONValues(buf, atEnd) {
+  const values = [];
+  let i = 0;
+  const n = buf.length;
+  while (i < n) {
+    while (i < n && /\s/.test(buf[i])) i++;
+    if (i >= n) break;
+    const start = i;
+    const c = buf[i];
+    if (c === '{' || c === '[') {
+      let depth = 0, inStr = false, esc = false, j = i;
+      for (; j < n; j++) {
+        const ch = buf[j];
+        if (inStr) {
+          if (esc) esc = false;
+          else if (ch === '\\') esc = true;
+          else if (ch === '"') inStr = false;
+        } else if (ch === '"') inStr = true;
+        else if (ch === '{' || ch === '[') depth++;
+        else if (ch === '}' || ch === ']') { depth--; if (depth === 0) { j++; break; } }
+      }
+      if (depth !== 0) return { values, rest: buf.slice(start) };
+      values.push(buf.slice(start, j)); i = j;
+    } else if (c === '"') {
+      let j = i + 1, esc = false, closed = false;
+      for (; j < n; j++) {
+        const ch = buf[j];
+        if (esc) esc = false;
+        else if (ch === '\\') esc = true;
+        else if (ch === '"') { j++; closed = true; break; }
+      }
+      if (!closed) return { values, rest: buf.slice(start) };
+      values.push(buf.slice(start, j)); i = j;
+    } else {
+      // number or literal: it ends at a blank or at the start of the next value; at the end of the buffer it may continue
+      let j = i;
+      while (j < n && !/[\s{\["]/.test(buf[j])) j++;
+      if (j >= n && !atEnd) return { values, rest: buf.slice(start) };
+      values.push(buf.slice(start, j)); i = j;
+    }
+  }
+  return { values, rest: "" };
+}
 
-      // --- header line: title + toggle buttons ---
-      const header = document.createElement("div");
-      header.className = "endpoint-header";
+// A response that is cut before its end (the node stopped, the connection was lost) may have had more to send: the card
+// says so.
+function showCut(container) {
+  const notice = document.createElement("div");
+  notice.style.cssText = "margin-top:6px;padding:6px 8px;border:1px solid #c33;border-radius:4px;background:#fff0f0;color:#900;";
+  notice.textContent = "Connection lost: nothing more will arrive here.";
+  container.appendChild(notice);
+}
 
-      const title = document.createElement("span");
-      title.className = "endpoint-title";
-      title.textContent =
-        typeof item === "string"
-          ? item
-          : (item && typeof item === "object" && typeof item.msg === "string"
-              ? item.msg
-              : "See detail");
+async function handleResponse(res, container) {
+  const render = (v) => {
+    if (Array.isArray(v)) v.forEach(it => renderItem(it, container));
+    else renderItem(v, container);
+  };
+  const renderValues = (texts) => texts.forEach(t => {
+    try { render(JSON.parse(t)); }
+    catch (e) { console.warn("PARSE FAIL:", e.message, "chunk:", t.substring(0, 120)); }
+  });
 
-      const buttons = document.createElement("span");
-      buttons.className = "endpoint-buttons";
+  if (!res.body) {
+    const text = await res.text();
+    renderValues(splitJSONValues(text, true).values);
+    return;
+  }
 
-      // --- sections (hidden by default) ---
-      const msgSection = document.createElement("div");
-      msgSection.className = "endpoint-section msg-section";
-      msgSection.textContent =
-        typeof item === "object"
-          ? JSON.stringify(item, null, 2)
-          : String(item);
+  const reader  = res.body.getReader();
+  const decoder = new TextDecoder();
+  let pending = "";
 
-      const formSection = document.createElement("div");
-      formSection.className = "endpoint-section";
+  while (true) {
+    let value, done;
+    try {
+      ({ value, done } = await reader.read());
+    } catch (e) {
+      console.warn("response cut:", e.message);
+      showCut(container);
+      return;
+    }
+    if (done) break;
+    pending += decoder.decode(value, { stream: true });
+    const r = splitJSONValues(pending, false);
+    renderValues(r.values);
+    pending = r.rest;
+  }
+  // the response has ended: what is left is complete (a number or a literal at the end)
+  renderValues(splitJSONValues(pending + decoder.decode(), true).values);
+}
 
-      const curlSection = document.createElement("div");
-      curlSection.className = "endpoint-section curl-section";
-      curlSection.textContent = generateCurl(item && item.req ? item.req : null);
+const renderItem = (item, container) => {
+  // console.log("renderItem item =", item, "isArray?", Array.isArray(item));
 
-      // --- toggle helper ---
-      const makeToggle = (label, section) => {
-        const btn = document.createElement("button");
-        btn.className = "toggle-btn";
-        btn.textContent = label;
-        btn.onclick = () => {
-          section.classList.toggle("visible");
-          btn.classList.toggle("active");
-        };
-        return btn;
-      };
+  // --- wrapper ---
+  const wrapper = document.createElement("div");
+  wrapper.className = "endpoint-item";
 
-      const msgBtn = makeToggle("Msg", msgSection);
-      const formBtn = makeToggle("Form", formSection);
-      const curlBtn = makeToggle("Curl", curlSection);
+  // --- header line: title + toggle buttons ---
+  const header = document.createElement("div");
+  header.className = "endpoint-header";
 
-      buttons.appendChild(msgBtn);
-      buttons.appendChild(formBtn);
-      buttons.appendChild(curlBtn);
+  const title = document.createElement("span");
+  title.className = "endpoint-title";
+  (function () {
+    if (typeof item === "string") {
+      title.textContent = item;
+    } else if (item && typeof item === "object" && "msg" in item) {
+      // msg puede ser string, número, array u objeto
+      title.textContent = typeof item.msg === "string" ? item.msg : JSON.stringify(item.msg);
+    } else {
+      var jsonStr = JSON.stringify(item, null, 2);
+      title.textContent = jsonStr.split('\n')[0]; // primera línea
+    }
+  })();
 
-      header.appendChild(title);
-      header.appendChild(buttons);
-      wrapper.appendChild(header);
-      wrapper.appendChild(msgSection);
-      wrapper.appendChild(formSection);
-      wrapper.appendChild(curlSection);
+  const buttons = document.createElement("span");
+  buttons.className = "endpoint-buttons";
 
-      container.appendChild(wrapper);
+  // --- sections (hidden by default) ---
+  const msgSection = document.createElement("div");
+  msgSection.className = "endpoint-section";
+  msgSection.style.cssText =
+    "white-space:pre-wrap;font-family:monospace;font-size:0.85rem;";
+  msgSection.textContent =
+    typeof item === "object"
+      ? JSON.stringify(item, null, 2)
+      : String(item);
 
-      // ==========================================================
-      // Si item.req existe -> construimos el formulario
-      // ==========================================================
-      if (item && typeof item === "object" && item.req) {
-        const req = item.req;
+  const formSection = document.createElement("div");
+  formSection.className = "endpoint-section";
+  formSection.style.marginTop = "8px";
 
-        // vínculo item <-> formSection
-        formSection._item = item;
-        item._form = formSection;
-        item._req = req;
+  const curlSection = document.createElement("div");
+  curlSection.className = "endpoint-section";
+  curlSection.style.cssText =
+    "white-space:pre-wrap;font-family:monospace;font-size:0.85rem;background:#2d2d2d;color:#f8f8f2;padding:8px;border-radius:4px;overflow-x:auto;";
 
-        // --------------------------------------------------------
-        // Detección de variables en URL y body (item._vars)
-        // --------------------------------------------------------
-        const vars = {};
+  // --- toggle helper ---
+  const makeToggle = (label, section) => {
+    const btn = document.createElement("button");
+    btn.className = "toggle-btn";
+    btn.textContent = label;
+    btn.onclick = () => {
+      section.classList.toggle("visible");
+      btn.classList.toggle("active");
+    };
+    return btn;
+  };
 
-        if (req.requrl) {
-          const reUrl = /\$(\w+)/g;
-          let m;
-          while ((m = reUrl.exec(req.requrl)) !== null) {
-            vars[m[1]] = true;
-          }
-        }
-        const method = req.reqtype || "GET";
-        if (method !== "GET" && req.reqbody && typeof req.reqbody === "string") {
-          const reBody = /\$(\w+)/g;
-          let m;
-          while ((m = reBody.exec(req.reqbody)) !== null) {
-            vars[m[1]] = true;
-          }
-        }
+  const hasReq = item && typeof item === "object" && item.req;
+  let formBtn, req; // visibles en todo renderItem
 
-        item._vars = vars;
+  if (hasReq) {
+    const msgBtn = makeToggle("Msg", msgSection);
+    msgBtn.title = "Show received message JSON";
+    formBtn = makeToggle("Form", formSection);
+    formBtn.title = "Show input form and send button";
+    const curlBtn = makeToggle("Curl", curlSection);
+    curlBtn.title = "Show curl command (live preview)";
 
-        // Optional JSON HEADERS
-        if (req.reqheaders) {
-          const headersTa = document.createElement("textarea");
-          headersTa.placeholder = "reqheaders (JSON)";
-          headersTa.value = req.reqheaders;
-          headersTa.id = `headers_${Math.random().toString(16).slice(2)}`;
-          headersTa.style.display = "block";
-          headersTa.style.marginTop = "4px";
-          formSection.appendChild(headersTa);
-        }
+    buttons.appendChild(msgBtn);
+    buttons.appendChild(formBtn);
+    buttons.appendChild(curlBtn);
+  } else {
+    const moreBtn = document.createElement("button");
+    moreBtn.className = "toggle-btn";
+    moreBtn.textContent = "More";
+    moreBtn.title = "Show full message";
+    moreBtn.onclick = function () {
+      msgSection.classList.toggle('visible');
+      moreBtn.classList.toggle('active');
+    };
+    buttons.appendChild(moreBtn);
+  }
 
-        // --- Botón Process ---
-        const btn = document.createElement("button");
-        btn.textContent = "Process";
-        btn.style.cssText = "margin-top:6px;padding:4px 8px;";
+  header.appendChild(title);
+  header.appendChild(buttons);
 
-        // --- handleResponse (renderiza respuestas anidadas dentro de wrapper) ---
-        async function handleResponse(res) {
-          const target = wrapper;
-          if (!res.body) {
-            const text = await res.text();
-            console.log("TEXT RECEIVED (no stream)", text);
-            let result;
-            try { result = JSON.parse(text); } catch { result = text; }
-            if (Array.isArray(result)) {
-              result.forEach(it => renderItem(it, target));
-            } else {
-              renderItem(result, target);
-            }
-            return;
-          }
+  const branchBtn = document.createElement("button");
+  branchBtn.className = "branch-btn";
+  branchBtn.textContent = "\u25BE";
+  branchBtn.title = "Collapse / expand what hangs from this card";
+  branchBtn.onclick = () => {
+    branchBtn.textContent = wrapper.classList.toggle("collapsed") ? "\u25B8" : "\u25BE";
+  };
+  header.insertBefore(branchBtn, header.firstChild);
+  wrapper.appendChild(header);
+  wrapper.appendChild(msgSection);
+  wrapper.appendChild(formSection);
+  wrapper.appendChild(curlSection);
+  
+  // console.log("container in DOM?", document.contains(container), container);
 
-          const reader = res.body.getReader();
-          const decoder = new TextDecoder();
-          let buffer = "";
-          let inArray = false;
-          let depth = 0;
-          let current = "";
+  container.appendChild(wrapper);
+  if (container.classList.contains("endpoint-item")) container.classList.add("has-branch");
 
-          const flushElement = chunk => {
-            const s = chunk.trim();
-            if (!s) return;
-            let parts = [];
-            let d = 0;
-            let currentPart = "";
-            for (let i = 0; i < s.length; i++) {
-              const ch = s[i];
-              if (ch === "{" || ch === "[") d++;
-              if (ch === "}" || ch === "]") d--;
-              if (ch === "," && d === 0) {
-                if (currentPart.trim()) parts.push(currentPart.trim());
-                currentPart = "";
-              } else {
-                currentPart += ch;
-              }
-            }
-            if (currentPart.trim()) parts.push(currentPart.trim());
-            parts.forEach(part => {
-              const clean = part.trim();
-              if (!clean) return;
-              console.log("JSON ELEMENT PART", clean);
-              try {
-                const parsed = JSON.parse(clean);
-                if (Array.isArray(parsed)) {
-                  parsed.forEach(it => renderItem(it, target));
-                } else {
-                  renderItem(parsed, target);
-                }
-              } catch (e) {
-                console.error("Error parsing element", e, clean);
-              }
-            });
-          };
+  // ==========================================================
+  // Si item.req existe -> construimos el formulario
+  // ==========================================================
+  if (item && typeof item === "object" && item.req) {
+    req = item.req;
 
-          while (true) {
-            const { value, done } = await reader.read();
-            if (done) break;
-            const chunkText = decoder.decode(value, { stream: true });
-            console.log("CHUNK RAW", chunkText);
-            buffer += chunkText;
-            for (let i = 0; i < buffer.length; i++) {
-              const ch = buffer[i];
-              if (!inArray) {
-                if (ch === "[") { inArray = true; }
-                continue;
-              }
-              if (ch === "]" && depth === 0) {
-                flushElement(current);
-                current = "";
-                inArray = false;
-                continue;
-              }
-              current += ch;
-              if (ch === "{" || ch === "[") depth++;
-              if (ch === "}" || ch === "]") depth--;
-              if (inArray && depth === 0 && (ch === "}" || ch === "]")) {
-                flushElement(current);
-                current = "";
-              }
-            }
-            buffer = "";
-          }
-          flushElement(current);
-        }
+    // vínculo item <-> formSection (item._form es usado por handlers.js)
+    formSection._item = item;
+    item._form = formSection;
+    item._req = req;
 
-        // --- onclick del botón Process ---
-        btn.onclick = async (ev) => {
-          ev.preventDefault();
+    // --------------------------------------------------------
+    // Detección de variables en URL y body (item._vars)
+    // --------------------------------------------------------
+    const vars = {};
 
-          const req = item._req;
-          const baseVars = item._vars || {};
-          const method = req.reqtype || "GET";
+if (req.requrl) {
+  const reUrl = /\$(\w+)/g;
+  let m;
+  while ((m = reUrl.exec(req.requrl)) !== null) {
+    vars[m[1]] = true;
+  }
+}
+// Solo escanear el body si NO es GET
+const method = req.reqtype || "GET";
+if (method !== "GET" && req.reqbody && typeof req.reqbody === "string") {
+  const reBody = /\$(\w+)/g;
+  let m;
+  while ((m = reBody.exec(req.reqbody)) !== null) {
+    vars[m[1]] = true;
+  }
+}
 
-          const path = new URL(req.requrl, window.location.origin).pathname;
-          const special = window.specialVarHandlers?.[path];
 
-          const hasVars = Object.keys(baseVars).length > 0;
-          const isPrimitiveBody =
-            method !== "GET" &&
-            req.reqbody !== null &&
-            req.reqbody !== undefined &&
-            (typeof req.reqbody === "number" ||
-              typeof req.reqbody === "string" ||
-              typeof req.reqbody === "boolean");
-          const isPlainObjectBody =
-            method !== "GET" &&
-            req.reqbody &&
-            typeof req.reqbody === "object" &&
-            !Array.isArray(req.reqbody);
+    item._vars = vars;
 
-          console.log("DEBUG hasVars =", hasVars);
-          console.log("DEBUG isPrimitiveBody =", isPrimitiveBody);
-          console.log("DEBUG isPlainObjectBody =", isPlainObjectBody);
-          console.log("DEBUG special =", special);
-
-          // ===== CASO 1: GET sin vars ni body editable -> FETCH DIRECTO =====
-          if (!special && method === "GET" && !hasVars && !isPrimitiveBody && !isPlainObjectBody) {
-            const fetchOpts = { method, headers: { "Content-Type": "application/json" } };
-            try {
-              const res = await fetch(req.requrl, fetchOpts);
-              await handleResponse(res);
-            } catch (e) {
-              console.error(e);
-              msgSection.textContent += `\nError: ${e.message}`;
-            }
-            return;
-          }
-
-          // ===== CASO 2: HAY SPECIAL O EDICIÓN DE USUARIO =====
-          let specialVars;
-          if (special) {
-            console.log("RAMA: special");
-            specialVars = await special(baseVars, item);
-          } else if (isPlainObjectBody && !hasVars) {
-            console.log("RAMA: objectBodyInputHandler");
-            specialVars = await objectBodyInputHandler(baseVars, item);
-          } else {
-            console.log("RAMA: userInputHandler");
-            specialVars = await userInputHandler(baseVars, item);
-          }
-
-          const vars = { ...baseVars };
-          if (Array.isArray(specialVars)) {
-            specialVars.forEach(v => {
-              if (!v || typeof v.name !== "string") return;
-              vars[v.name] = v.value;
-            });
-          }
-
-          // >>> GET con $vars <<<
-          if (method === "GET") {
-            alert(["vars",JSON.stringify(vars)]);
-            const finalUrl = fillBodyWithValues(req.requrl, vars);
-            console.log("DEBUG finalUrl =", finalUrl);
-            const fetchOpts = { method, headers: { "Content-Type": "application/json" } };
-            try {
-              const res = await fetch(finalUrl, fetchOpts);
-              await handleResponse(res);
-            } catch (e) {
-              console.error(e);
-              msgSection.textContent += `\nError: ${e.message}`;
-            }
-            return;
-          }
-
-          // Construir body con o sin plantilla
-          let body;
-          const reqBody = req.reqbody;
-          const hasTemplateVars = typeof reqBody === "string" && /\$\w+/.test(reqBody);
-          if (!hasTemplateVars && "body" in vars) {
-            body = vars.body;
-          } else {
-            body = fillBodyWithValues(reqBody, vars);
-          }
-
-          const fetchOpts = { method, headers: { "Content-Type": "application/json" } };
-          if (method === "POST" || method === "PUT" || method === "PATCH") {
-            if (body !== undefined) fetchOpts.body = JSON.stringify(body);
-          }
-
-          try {
-            const res = await fetch(req.requrl, fetchOpts);
-            await handleResponse(res);
-          } catch (e) {
-            console.error(e);
-            msgSection.textContent += `\nError: ${e.message}`;
-          }
-        };
-
-        formSection.appendChild(btn);
+    var updateCurlPreview = function () {
+      var curl = getCurrentCurl(item);
+      if (item._curlPreview) {
+        item._curlPreview.textContent = curl;
+      }
+      if (item._curlStandalone) {
+        item._curlStandalone.textContent = curl;
       }
     };
+
+    // Optional JSON HEADERS
+    let headersTa = null;
+    if (req.reqheaders) {
+      headersTa = document.createElement("textarea");
+      headersTa.placeholder = "reqheaders (JSON)";
+      headersTa.value = req.reqheaders;
+      headersTa.id = `headers_${Math.random().toString(16).slice(2)}`;
+      headersTa.style.display = "block";
+      headersTa.style.marginTop = "4px";
+      headersTa.oninput = updateCurlPreview;
+      formSection.appendChild(headersTa);
+      item._headersTa = headersTa;
+    }
+
+
+
+    // Detectar tipo de request para mostrar inputs inline
+    const hasVars = Object.keys(vars).length > 0;
+    const isPrimitiveBody =
+      method !== "GET" &&
+      req.reqbody !== null &&
+      req.reqbody !== undefined &&
+      (typeof req.reqbody === "number" ||
+        typeof req.reqbody === "string" ||
+        typeof req.reqbody === "boolean");
+    const isPlainObjectBody =
+      method !== "GET" &&
+      req.reqbody &&
+      typeof req.reqbody === "object" &&
+      !Array.isArray(req.reqbody);
+
+    // Mostrar inputs de parámetros inmediatamente
+    if (hasVars) {
+      Object.keys(vars).forEach(varName => {
+        const label = document.createElement("label");
+        label.textContent = `${varName}: `;
+        label.style.cssText = "display:block;margin-top:4px;";
+        const inp = document.createElement("input");
+        inp.id = `var_${varName}_${Math.random().toString(16).slice(2)}`;
+        inp.type = varName.toLowerCase().includes("int") ? "number" : "text";
+        inp.onkeydown = (e) => { if (e.key === "Enter") btn.click(); };
+        inp.oninput = updateCurlPreview;
+        item._varInputIds = item._varInputIds || {};
+        item._varInputIds[varName] = inp.id;
+        formSection.appendChild(label);
+        formSection.appendChild(inp);
+      });
+    }
+    if (isPrimitiveBody) {
+      const label = document.createElement("label");
+      label.textContent = "body:";
+      label.style.cssText = "display:block;margin-top:4px;";
+      const inp = document.createElement("input");
+      inp.id = `var_body_${Math.random().toString(16).slice(2)}`;
+      inp.onkeydown = (e) => { if (e.key === "Enter") btn.click(); };
+      inp.oninput = updateCurlPreview;
+      item._bodyInputId = inp.id;
+      if (typeof req.reqbody === "number") {
+        inp.type = "number"; inp.value = String(req.reqbody);
+      } else if (typeof req.reqbody === "boolean") {
+        inp.type = "checkbox"; inp.checked = req.reqbody;
+      } else {
+        inp.type = "text"; inp.value = req.reqbody;
+      }
+      formSection.appendChild(label);
+      formSection.appendChild(inp);
+    } else if (isPlainObjectBody) {
+      item._bodyFieldIds = {};
+      Object.entries(req.reqbody).forEach(([key, value]) => {
+        const label = document.createElement("label");
+        label.textContent = `${key}: `;
+        label.style.cssText = "display:block;margin-top:4px;";
+        const inp = document.createElement("input");
+        inp.id = `body_${key}_${Math.random().toString(16).slice(2)}`;
+        inp.onkeydown = (e) => { if (e.key === "Enter") btn.click(); };
+        inp.oninput = updateCurlPreview;
+        if (typeof value === "number") {
+          inp.type = "number"; inp.value = String(value);
+        } else if (typeof value === "boolean") {
+          inp.type = "checkbox"; inp.checked = value;
+        } else {
+          inp.type = "text"; inp.value = value ?? "";
+        }
+        item._bodyFieldIds[key] = inp.id;
+        formSection.appendChild(label);
+        formSection.appendChild(inp);
+      });
+    }
+
+    // Botón Enviar siempre visible
+    const btn = document.createElement("button");
+    btn.textContent = "Enviar";
+    btn.style.cssText = "margin-top:6px;padding:4px 8px;";
+
+    btn.onclick = async (ev) => {
+      ev.preventDefault();
+
+      const path = new URL(req.requrl, window.location.origin).pathname;
+      const special = window.specialVarHandlers?.[path];
+      const finalVars = {};
+
+      if (special) {
+        const specialVars = await special(vars, item);
+        if (Array.isArray(specialVars)) {
+          specialVars.forEach(v => {
+            if (!v || typeof v.name !== "string") return;
+            finalVars[v.name] = v.value;
+          });
+        }
+      }
+      if (hasVars) {
+        Object.keys(vars).forEach(name => {
+          const input = item._varInputIds && document.getElementById(item._varInputIds[name]);
+          if (!input) return;
+          if (input.type === "number") finalVars[name] = input.value === "" ? null : Number(input.value);
+          else if (input.type === "checkbox") finalVars[name] = input.checked;
+          else finalVars[name] = input.value;
+        });
+      }
+      if (isPrimitiveBody) {
+        const bodyInput = item._bodyInputId && document.getElementById(item._bodyInputId);
+        if (bodyInput) {
+          if (bodyInput.type === "number") finalVars.body = bodyInput.value === "" ? null : Number(bodyInput.value);
+          else if (bodyInput.type === "checkbox") finalVars.body = bodyInput.checked;
+          else finalVars.body = bodyInput.value;
+        }
+      } else if (isPlainObjectBody) {
+        const updatedBody = { ...req.reqbody };
+        Object.keys(updatedBody).forEach(key => {
+          const input = item._bodyFieldIds && document.getElementById(item._bodyFieldIds[key]);
+          if (!input) return;
+          if (input.type === "number") updatedBody[key] = input.value === "" ? null : Number(input.value);
+          else if (input.type === "checkbox") updatedBody[key] = input.checked;
+          else updatedBody[key] = input.value;
+        });
+        finalVars.body = updatedBody;
+      }
+
+      const finalUrl = hasVars ? fillBodyWithValues(req.requrl, finalVars) : req.requrl;
+
+      // actualizar msgSection con variables del form sustituidas (solo msg+req, sin DOM)
+      var msgJson = JSON.stringify({ msg: item.msg, req: item.req }, null, 2);
+      msgJson = fillBodyWithValues(msgJson, finalVars);
+      msgSection.textContent = msgJson;
+
+      if (method === "GET") {
+        try {
+          console.log("SEND", method, finalUrl);
+          const res = await fetch(finalUrl, { method, headers: { "Content-Type": "application/json" } });
+          appendCurlToDiv(curlSection, method, finalUrl, undefined, headersTa);
+          await handleResponse(res, wrapper);
+        } catch (e) {
+          console.error(e);
+          var errEl = document.createElement('div');
+          errEl.style.cssText = 'color:red;margin-top:4px;';
+          errEl.textContent = 'Error: ' + (e.message || e);
+          msgSection.appendChild(errEl);
+        }
+        return;
+      }
+
+      let body;
+      const reqBody = req.reqbody;
+      const hasTemplateVars = typeof reqBody === "string" && /\$\w+/.test(reqBody);
+      if (!hasTemplateVars && "body" in finalVars) {
+        body = finalVars.body;
+      } else {
+        body = fillBodyWithValues(reqBody, finalVars);
+      }
+
+      const fetchOpts = { method, headers: { "Content-Type": "application/json" } };
+      if (method === "POST" || method === "PUT" || method === "PATCH") {
+        if (body !== undefined) fetchOpts.body = JSON.stringify(body);
+      }
+      try {
+        console.log("SEND", method, finalUrl, fetchOpts.body || "(no body)");
+        const res = await fetch(finalUrl, fetchOpts);
+        appendCurlToDiv(curlSection, method, finalUrl, body, headersTa);
+        await handleResponse(res, wrapper);
+      } catch (e) {
+        console.error(e);
+        var errEl = document.createElement('div');
+        errEl.style.cssText = 'color:red;margin-top:4px;';
+        errEl.textContent = 'Error: ' + (e.message || e);
+        msgSection.appendChild(errEl);
+      }
+    };
+
+    formSection.appendChild(btn);
+
+    // Click en el título del endpoint abre el form
+    title.style.cursor = 'pointer';
+    title.title = 'Click to open form';
+    title.onclick = () => {
+      formSection.classList.add('visible');
+      formBtn.classList.add('active');
+    };
+
+    // Curl standalone section
+    var curlStandalone = document.createElement('pre');
+    curlStandalone.style.cssText = 'background:#2d2d2d;color:#f8f8f2;padding:8px;border-radius:4px;overflow-x:auto;font-size:11px;cursor:pointer;margin:0;white-space:pre-wrap;word-break:break-all;';
+    curlStandalone.title = 'Click to copy';
+    curlStandalone.onclick = function () {
+      navigator.clipboard.writeText(curlStandalone.textContent).then(function () {
+        curlStandalone.style.background = '#1a4a1a';
+        setTimeout(function () { curlStandalone.style.background = '#2d2d2d'; }, 600);
+      }).catch(function () {});
+    };
+    item._curlStandalone = curlStandalone;
+    curlSection.appendChild(curlStandalone);
+
+    updateCurlPreview();
+  }
+
+  // Si no tiene formulario, click en título = mostrar/ocultar Msg completo
+  if (!req) {
+    title.style.cursor = 'pointer';
+    title.title = 'Click to see full message';
+    title.onclick = function () {
+      msgSection.classList.toggle('visible');
+    };
+  }
+};
+
 
     // ============================================================
     // Bootstrap: usa window.initialRequestMessage
     // ============================================================
-    (function init() {
+    (async function init() {
       const root = document.getElementById("root");
       if (!root) return;
 
-      if (window.initialRequestMessage) {
-        renderItem(window.initialRequestMessage, root);
-      } else {
-        root.textContent = "No initialRequestMessage defined.";
+      try {
+        const res = await fetch("/start/S0/u", { headers: { "Content-Type": "application/json" } });
+        await handleResponse(res, root);
+      } catch (e) {
+        // console.error("Startup failed:", e);
       }
     })();
   </script>
