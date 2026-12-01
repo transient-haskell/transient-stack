@@ -135,22 +135,19 @@ receive1  isTeleport lc = do
     Right (SDone, _, _, _,_)    -> error "endpoint/teleport: SDone not expected"
     Right (SError e, _, _, _,_) -> error $ show ("unexpected remote error:",e)
     Right (SLast logs, s2, closr, map, isfromremote) -> do
-      -- each visit of a run expects its own final message: the subscription is removed when the last one arrives
-      visits <- liftIO $ atomically $ do
+      -- each visit of a run expects its own final message: the subscription is removed when the last one arrives. The
+      -- count and the removal are one transaction: a visit that arrives in between would lose its subscription
+      lastVisit <- liftIO $ atomically $ do
         let dbr= getDBRef (keyResource lc) :: DBRef LocalClosure
         cur <- readDBRef dbr
         case cur of
-          Just c | localVisits c > 1 -> writeDBRef dbr c {localVisits = localVisits c - 1} >> return (localVisits c)
-          _ -> return 1
-      when (visits <= 1) $ do
-        cleanEVar ev
-        -- the closure has no subscription any more: the next visit (the next iteration of a loop that goes through this point
-        -- again) subscribes again. It is the stored closure that changes, not a copy of it: `writeResource` writes the
-        -- persistent storage and not the cache that `readDBRef` reads
-        liftIO $ atomically $ do
-          let dbr= getDBRef (keyResource lc) :: DBRef LocalClosure
-          cur <- readDBRef dbr
-          forM_ cur $ \c -> writeDBRef dbr c {localEvar = Nothing}
+          Just c | localVisits c > 1 -> writeDBRef dbr c {localVisits = localVisits c - 1} >> return False
+          -- the closure has no subscription any more: the next visit (the next iteration of a loop that goes through this
+          -- point again) subscribes again. It is the stored closure that changes, not a copy of it: `writeResource` writes
+          -- the persistent storage and not the cache that `readDBRef` reads
+          Just c -> writeDBRef dbr c {localEvar = Nothing} >> return True
+          Nothing -> return True
+      when lastVisit $ cleanEVar ev
       -- the finish of the called node ('notifyCallingNode') carries no log: there is nothing to continue with
       when (null logs) empty
       let conn' = fromMaybe (error "receive1: no connection") $ unsafeCoerce $ M.lookup (typeOf (ofType :: Connection))  map
@@ -249,16 +246,19 @@ Endpoints can be continued by messages written to their 'EVar'.  The name is
 stable across nodes that share the same code base, so distributed peer nodes
 refer to the same continuation by the same identifier.
 -}
-endpoint maybeName= endpoint1 False maybeName <|> (tr "escape" >> empty)
+endpoint maybeName= endpoint1 False (return ()) maybeName <|> (tr "escape" >> empty)
 
 -- | An endpoint that can be invoked after a restart, as the one of a request ('Transient.Move.Web.minput'): when it is
 -- created, it counts as a job that never ends, so that its closure and the path to it are stored (see 'addJobRef').
 -- After a restart the closure is read from the files, already counted.
-endpointPinned :: Maybe BSS.ByteString -> TransIO ()
-endpointPinned maybeName= endpoint1 True maybeName <|> (tr "escape" >> empty)
+--
+-- @onSubscribe@ runs if this visit is the one that subscribes to the endpoint, before it does: of the concurrent visits of
+-- the same point only one does.
+endpointPinned :: TransIO () -> Maybe BSS.ByteString -> TransIO ()
+endpointPinned onSubscribe maybeName= endpoint1 True onSubscribe maybeName <|> (tr "escape" >> empty)
 
-endpoint1 :: Bool -> Maybe BSS.ByteString  -> TransIO ()
-endpoint1 pin maybeName = do
+endpoint1 :: Bool -> TransIO () -> Maybe BSS.ByteString  -> TransIO ()
+endpoint1 pin onSubscribe maybeName = do
 
   log@Log {recover, partLog, restLog, hashClosure=hash} <- getLog
   pstring <- giveParseString
@@ -306,16 +306,25 @@ endpoint1 pin maybeName = do
           -- a pinned endpoint that subscribes again (not in a replay, where the count is the one that was stored) is needed
           -- again: see the unpin in 'receive1'
           let newSub = not (nullLog partLog) && not revisit && not recover
-          liftIO $ atomically $ do
+          -- the closure may have lost or gained its subscription since it was read (a final message, another visit): what
+          -- was decided is not valid, and the visit starts again with the current one
+          changed <- liftIO $ atomically $ do
             cur <- readDBRef dblocalclos
-            writeDBRef dblocalclos $ case cur of
-              Just LocalClosure{localJobs= j, localVisits= v} -> stored{localJobs= j, localVisits= if revisit then v + 1 else localVisits}
-              Nothing                                         -> stored
-            when (pin && newSub) $ addJobRef 1 dblocalclos
-          
-          liftIO $ tryPutMVar localMvar ()   -- getClosurelog blocks on the MVar, so we need to release it here when it has been restored
+            case cur of
+              Just c@LocalClosure{localEvar= current} | isJust current /= isJust localEvar -> return $ Just c
+              _ -> do
+                writeDBRef dblocalclos $ case cur of
+                  Just LocalClosure{localJobs= j, localVisits= v} -> stored{localJobs= j, localVisits= if revisit then v + 1 else localVisits}
+                  Nothing                                         -> stored
+                when (pin && newSub) $ addJobRef 1 dblocalclos
+                return Nothing
 
-          return (Just locClos, closure)
+          case changed of
+            Just c -> attach (Just c)
+            Nothing -> do
+              liftIO $ tryPutMVar localMvar ()   -- getClosurelog blocks on the MVar, so we need to release it here when it has been restored
+
+              return (Just locClos, closure)
         _ -> do
       
           mv <- liftIO  newEmptyMVar
@@ -366,6 +375,9 @@ endpoint1 pin maybeName = do
 
   -- `visited` is the closure that this visit found, if it was not the one that created it
   (visited, closure) <- attach mr
+  -- the stored closure is shared by the concurrent visits of this point: what this computation sends is in its own copy
+  setData closure
+  when (maybe True (isNothing . localEvar) visited) onSubscribe
 
   conn <- tryState <|> error "endpoint: No connection" :: TransIO Connection
 

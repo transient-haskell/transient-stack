@@ -103,6 +103,7 @@ tests =
   , checkChainOfThreeNodes
   , checkAlternativeOfTwoRunAtToTheSameNode
   , checkFiveSequentialCalls
+  , checkConcurrentCalls
   ]
 
 -- | The tests to run: all of them, or only those whose indices (positions in 'tests', starting at 0, separated
@@ -279,6 +280,19 @@ checkFiveSequentialCalls = loggedc $ do
                 return (acc ++ [r])) [] [1 .. 5 :: Int]
       onAll $ liftIO $ assert (rs == [2, 4, 6, 8, 10]) $ print ("OK: five sequential calls", rs)
       return "checkFiveSequentialCalls"
+
+-- | the iterations of a `for` call the same `runAt` at the same time: they share its endpoints in both nodes. Every round has
+-- to get its 20 answers (a lost message shows as a `collect 0` that never ends). It needs several cores to show the races
+checkConcurrentCalls = loggedc $ do
+      (node0:node1:_) <- local getNodes
+      ttr "------------- checking concurrent calls from the same point ----------------"
+      oks <- foldM (\acc _ -> do
+                rs <- liftCloud (collect 0) $ do
+                        i <- local $ for [1 .. 20 :: Int]
+                        runAt node1 $ local $ return (i * 10)
+                return (acc ++ [sort rs == [10, 20 .. 200]])) [] [1 .. 30 :: Int]
+      onAll $ liftIO $ assert (and oks) $ print ("OK: concurrent calls", length oks)
+      return "checkConcurrentCalls"
 
 checkNonSerializableMutableVariables = loggedc $ do
       (node0:node1:node2:node3:_) <- local getNodes

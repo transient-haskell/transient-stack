@@ -5,7 +5,7 @@
 From the repository root, inside the nix shell (see CLAUDE.md):
 
 ```bash
-cabal test distributed                           # the 26 tests of AssertTests.hs, each one in four nodes (about 20 minutes)
+cabal test distributed                           # the 27 tests of AssertTests.hs, each one in four nodes (about 20 minutes)
 DISTRIBUTED_ONLY="3 9" cabal test distributed    # only the tests with those indices (positions in the list `tests`, from 0)
 transient-universe/tests/distributed/runall.sh   # the scenarios that kill and restart nodes (about 30 minutes)
 transient-universe/tests/distributed/runeverything.sh   # compiles what is needed and runs both
@@ -95,6 +95,7 @@ The index is the position in the list `tests`. Each test asserts its own result 
 | 23 | `checkChainOfThreeNodes` | node1 → node2 → node3, composed monadically (the reentrant one without returning to the first node) |
 | 24 | `checkAlternativeOfTwoRunAtToTheSameNode` | alternative of two `runAt` to the **same** node: each one has its own `wormhole` and answers with its value |
 | 25 | `checkFiveSequentialCalls` | five calls in sequence to the same node (the fifth one used to not come back) |
+| 26 | `checkConcurrentCalls` | 20 concurrent calls from the same point (a `for` of `runAt`), 30 rounds, in four cores: every round gets its 20 answers and ends. They share the endpoints of the call in both nodes; the races of the visits, of the final messages and of the kill order showed here |
 
 ## Cleanup of the endpoints of a remote call
 

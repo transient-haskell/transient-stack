@@ -42,6 +42,7 @@ main = void $ keep $ initNode $ do
             [] -> "No bids for " ++ product'
             _  -> let (amount, bidder) = maximum [ (a, w) | (w, a) <- bids ]
                   in "Winner: " ++ bidder ++ ", product: " ++ product' ++ ", price: " ++ show amount
+      moutput result
       localIO $ putStrLn result
       local $ do
         putMailbox' auction $ Closed result

@@ -580,14 +580,14 @@ teleport =  do
   -- ttr ("teleport app",app)
   -- when (not app) $ 
     -- endpoint must be here even with applicative since it return the remote response of each remote app term
-  -- the finish of the call is registered before the endpoint, so that the listener of the endpoint is within its scope
-  when (calling conn && not (recover log)) $ onAll $ notifyCalledNode conn
   -- The arrival of the call in the called node (the second teleport): the thread that arrives does not go on, the
   -- computation goes on by the message injected in the endpoint. The alternatives after the term of the call belong to
   -- the caller, so they must not be executed here, except if the term is skipped by a "w/" in the log: then it is the
   -- alternative which has to run. In an applicative the next term must run, so nothing is marked there
   -- the endpoint of the caller waits for the responses, which can arrive after a restart: it is stored while the call lasts
-  onAll $ (if calling conn && not (recover log) then endpointPinned else endpoint) Nothing <|> do
+  -- the finish of the call is registered by the visit that subscribes, before it does, so that the listener of the endpoint
+  -- is within its scope
+  onAll $ (if calling conn && not (recover log) then endpointPinned (notifyCalledNode conn) Nothing else endpoint Nothing) <|> do
             app <- gets isApplicative
             when (recover log && not (calling conn) && not app) $ do
               segment <- if null (restLog log) then return mempty else toLazyByteString <$> firstFragment (restLog log)
@@ -650,7 +650,13 @@ teleport =  do
             -- when (isNothing mc) $ setLastClosureForConnection idConn prevClosDBRef
 
  
-            prevlog <- noTrans $ getClosureLogFrom prevClosDBRef remoteClosDBRef
+            -- the last fragment is the one of this computation, not the one of the stored closure, which a concurrent
+            -- visit can have changed
+            mown <- getData
+            prevlog <- case mown of
+              Just own | prevClosDBRef /= remoteClosDBRef, getDBRef (keyResource own) == prevClosDBRef ->
+                (<> [localLog own]) <$> noTrans (getClosureLogFrom (prevClos own) remoteClosDBRef)
+              _ -> noTrans $ getClosureLogFrom prevClosDBRef remoteClosDBRef
             -- log <- getLog
             {-
                 prevlog es necesario para saber el fragmento a enviar edsde su lastclosure
@@ -745,7 +751,7 @@ notifyCallingNode conn = do
 -- | Notify the node that was called, when no threads remain here (the finish of the endpoint of the call in the calling
 -- node): nothing here depends on the call any more, so what hangs from the endpoint of the same name in the called node,
 -- which is the computation started by the call, must be killed. It is a 'SLast' with 'killClosureId' as origin.
--- It is registered before the endpoint of the call, which must be the one of a run (not a replay).
+-- It is registered by the endpoint of the call, which must be the one of a run (not a replay).
 notifyCalledNode :: Connection -> TransIO ()
 notifyCalledNode conn = do
     PrevClos prevClosDBRef mn _ _ _ :: PrevClos <- getData `onNothing` noExState "teleport"
@@ -755,10 +761,9 @@ notifyCalledNode conn = do
     let sess= fromMaybe (fst $ getSessClosure prevClosDBRef) mn
         clos= ClosureId $ BC.pack $ show $ hashClosure log
     -- a visit to an endpoint that is already active (another alternative of the same call) has not the listener of the
-    -- endpoint in its scope, so its finish would fire as soon as its thread ends: the first visit, which owns the
-    -- listener, is the one that orders the kill
-    mclos <- liftIO $ atomically $ readDBRef (getDBRef (kLocalClos sess clos) :: DBRef LocalClosure)
-    unless (maybe False (isJust . localEvar) mclos) $ onFinish' False $ const $ do
+    -- endpoint in its scope, so its finish would fire as soon as its thread ends: only the visit that subscribes, which
+    -- owns the listener, orders the kill (see 'endpointPinned')
+    onFinish' False $ const $ do
           -- the endpoint that waited for the responses is not needed any more after a restart (see 'teleport'), unless a job
           -- needs it
           liftIO $ atomically $ do
