@@ -99,5 +99,6 @@ api, HTTPMethod(..), HTTPHeaders(..), PostParams, noHTTP
 import Transient.Move.Defs
 import Transient.Move.Internals
 import Transient.Move.Logged
+import Transient.Move.Patterns
 import Transient.Mailboxes
 

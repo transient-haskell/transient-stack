@@ -376,7 +376,9 @@ endpoint1 pin onSubscribe maybeName = do
   -- `visited` is the closure that this visit found, if it was not the one that created it
   (visited, closure) <- attach mr
   -- the stored closure is shared by the concurrent visits of this point: what this computation sends is in its own copy
-  setData closure
+  -- in a collect the stored closure keeps the paths of all the visits (to replay them all after a restart), but what this
+  -- visit sends is its own path (when it has one: two consecutive endpoints reuse the closure as it is)
+  setData $ if iscollect && not recover && not (nullLog partLog) then closure{localLog= Fragment partLog} else closure
   when (maybe True (isNothing . localEvar) visited) onSubscribe
 
   conn <- tryState <|> error "endpoint: No connection" :: TransIO Connection

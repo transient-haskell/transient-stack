@@ -78,5 +78,7 @@ expect "files: only the closures of a job are stored, not the runAt ones" 'n0 du
 
 expect "files: the closures of the path to a job are all stored" 'n1 during: closures=2 counted=2 zero=0 broken-path=0;;n0 during: broken-path=0;;n0 after: closures=0 jobs=0;;RESULT \(1,0\); BACK: 1;;errors: $' ./runfiles.sh f2 ajob 9990 chain
 
+expect "federated: two peers, three workers announced at runtime, every peer gets all the aggregates" 'n0: .*\[11002,11003\];;n0: .*\[11004\];;n1: .*\[11002,11003\];;n1: .*\[11004\];;errors: $' ./runfederated.sh fed federated 11000
+
 echo "$((n - FAILS)) of $n scenarios passed"
 exit $FAILS

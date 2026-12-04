@@ -39,6 +39,7 @@ import Transient.Mailboxes
 import Transient.Parse
 import Transient.Move.Logged
 import Transient.Move.Internals hiding (pack)
+import Transient.Move.Patterns
 import Transient.Move.Defs
 import Transient.Indeterminism
 import Control.Applicative

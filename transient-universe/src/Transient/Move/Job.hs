@@ -263,7 +263,9 @@ collectc n delta action= Cloud $ sandboxDataCond preserveCollectFlag $ unCloud $
   states <- onAll $ liftIO $ newIORef M.empty
   onAll $ newRState $ CollectJobs []
 
-  r <- local $ collect' n timeleft $ unCloud $ do
+  -- liftCloud: only the calling node goes on after the collection. A node that is called inside it replays the path through
+  -- the collection and must stop with the response of its endpoint, as with any other collect
+  r <- liftCloud (collect' n timeleft) $ do
           r <- action
 
           modifyState' (\prevclos -> prevclos{preservePath=True}) $ error "no PrevClos state"

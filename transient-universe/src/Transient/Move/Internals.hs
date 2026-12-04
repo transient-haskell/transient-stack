@@ -397,25 +397,6 @@ unique f = do
       liftIO $ modifyIORef rmap $ \mapth -> M.insert id tv mapth
       f
 
--- | A wormhole opens a connection with another node anywhere in a computation.
--- `teleport` uses this connection to translate the computation back and forth between the two nodes connected.
--- If the connection fails, it search the network for suitable relay nodes to reach the destination node.
-wormholeRelay :: Loggable b => Node -> Cloud b -> Cloud b
-wormholeRelay node comp = do
-    onAll $
-        onException $ \e@(ConnectionError "no connection" nodeerr) ->
-           when (nodeerr == node) $ do unCloud $ findRelay node; continue
-    wormhole node comp
-    where
-        findRelay node = do
-            relaynode <- exploreNetUntil $ do
-                nodes <- local getNodes
-                let thenode = filter (== node) nodes
-                if not (null thenode) && isJust (connection $ Prelude.head thenode) then return $ Prelude.head nodes else empty
-              <|> error ("no connection to: " ++ show node)
-            local $ addNodes [node {nodeServices = nodeServices node ++ [Service $ M.fromList [("relay", show (nodeHost (relaynode :: Node), nodePort relaynode))]]}]
-
-
 -- | wormhole without searching for relay nodes.
 wormhole :: Loggable a => Node -> Cloud a -> Cloud a
 wormhole node (Cloud comp) =  local $  do
@@ -461,6 +442,12 @@ wormhole node (Cloud comp) =  local $  do
                   liftIO $ writeIORef (remoteNode conn) $ Just node
                   -- tr("WORMHOLE",node)
                   setData conn {synchronous = maybe False synchronous moldconn, calling = True}
+                  -- a call inside a 'collect' starts at the root of the called node, not at the closure where the previous call
+                  -- left the dialogue (successive calls outside of a collect do continue there: they share the stack of the called
+                  -- node). That closure can be gone by then: the finish of the previous call (see 'notifyCallingNode') arrives when
+                  -- its thread ends, which is concurrent with the calls that follow it (the rounds of successive 'collectc')
+                  incollect <- maybe False isCollect <$> getData
+                  when incollect $ updateLastClosureForConnection (idConn conn) dbClos0
                   prevprevclos <- tryState <|> noExState "teleport"
                   r <- comp
                   delState $ ClosToRespond dbClos0
@@ -791,33 +778,6 @@ setCloudState :: Typeable b => b -> Cloud ()
 setCloudState x = onAllDeep $ setState x
   -- modifyState' (\prevclos -> prevclos{preservePath=True}) $ noExState "setCloudState"
   -- onAll $ setState x
-
-
--- | execute a Transient action in each of the nodes connected.
---
--- The response of each node is received by the invoking node and processMessageed by the rest of the procedure.
--- By default, each response is processMessageed in a new thread. To restrict the number of threads
--- use the thread control primitives.
---
--- this snippet receive a message from each of the simulated nodes:
---
--- > main = keep $ do
--- >    let nodes= map createLocalNode [2000..2005]
--- >    addNodes nodes
--- >    (foldl (<|>) empty $ map listen nodes) <|> return ()
--- >
--- >    r <- clustered $ do
--- >               Connection (Just(PortNumber port, _, _, _)) _ <- getSData
--- >               return $ "hi from " ++ show port++ "\n"
--- >    liftIO $ putStrLn r
--- >    where
--- >    createLocalNode n= createNode "localhost" (PortNumber n)
-clustered :: Loggable a => Cloud a -> Cloud a
-clustered proc = foldNodes (<|>) empty proc
-
--- A variant of `clustered` that wait for all the responses and `mappend` them
-mclustered :: (Monoid a, Loggable a) => Cloud a -> Cloud a
-mclustered proc = foldNodes (<>) mempty proc
 
 
 -- |   Applies a function to all the known nodes that share the same services, accumulating the results using a specified operator.
@@ -2951,7 +2911,7 @@ connect' remotenode = loggedc $ do
 
         oldNodes <- local $ getNodes
 
-        mclustered . local $ do
+        foldNodes (<>) mempty . local $ do
           liftIO $ putStrLn "New nodes: " >> print newNodes
 
           addNodes newNodes
@@ -2976,37 +2936,6 @@ connect' _ = empty
 #endif
 
 
--- | crawl the nodes executing the same action in each node and accumulate the results using a binary operator
-foldNet :: Loggable a => (Cloud a -> Cloud a -> Cloud a) -> Cloud a -> Cloud a -> Cloud a
-foldNet op init action = atServer $ do
-  ref <- onAll $ liftIO $ newIORef Nothing -- eliminate additional results due to unneded parallelism when using (<|>)
-  r <- exploreNetExclude []
-  v <- localIO $ atomicModifyIORef ref $ \v -> (Just r, v)
-  case v of
-    Nothing -> return r
-    Just _ -> empty
-  where
-    exploreNetExclude nodesexclude = loggedc $ do
-      action `op` otherNodes
-      where
-        otherNodes = do
-          node <- local getMyNode
-          nodes <- local getNodes'
-          tr ("NODES to explore", nodes)
-          let nodesToExplore = Prelude.tail nodes \\ (node : nodesexclude)
-          foldNodes' nodesToExplore op init $
-            exploreNetExclude ((node : nodesexclude) `union` nodes)
-
-        getNodes' = getEqualNodes -- if isBrowserInstance then  return <$>getMyNode  -- getEqualNodes
-        -- else   getEqualNodes <> getWebNodes
-
--- | execute in all nodes discoverable and mappend all the results 
-exploreNet :: (Loggable a, Monoid a) => Cloud a -> Cloud a
-exploreNet = foldNet mappend mempty
-
--- | execute in all nodes discoverable and return every result in a stream
-exploreNetUntil :: (Loggable a) => Cloud a -> Cloud a
-exploreNetUntil = foldNet (<|>) empty
 
 -- | only execute if the the program is executing in the browser. The code inside can contain calls to the server.
 -- Otherwise return empty (so it stop the computation and may execute alternative computations).
