@@ -335,11 +335,7 @@ deltaLog (LogB initial) (LogB after) = LogB (drop (length initial) after)
 -- | Convert to 'Builder'. Holes are read each time the builder is run,
 -- not when it is built, so the current content is always serialised.
 renderLog :: LogB -> Builder
-renderLog (LogB segs) = foldMap seg segs
-  where
-  seg (Fixed b) = b
-  seg (Wait r)  = BI.builder $ \k br -> readIORef r >>= \b -> BI.runBuilderWith b k br
-  seg (Pending io) = BI.builder $ \k br -> io >>= \l -> BI.runBuilderWith (renderLog l) k br
+renderLog = renderLogB
 
 -- | True if the log is empty.
 nullLog :: LogB -> Bool

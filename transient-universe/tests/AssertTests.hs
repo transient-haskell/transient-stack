@@ -106,6 +106,7 @@ tests =
   , checkFiveSequentialCalls
   , checkConcurrentCalls
   , checkConcurrentCallsInCollectc
+  , checkNestedApplicativeOverTwoNodes
   ]
 
 -- | The tests to run: all of them, or only those whose indices (positions in 'tests', starting at 0, separated
@@ -309,6 +310,18 @@ checkConcurrentCallsInCollectc = loggedc $ do
                 return (acc ++ [sort rs == [10, 20 .. 200]])) [] [1 .. 3 :: Int]
       onAll $ liftIO $ assert (and oks) $ print ("OK: concurrent calls in collectc", length oks)
       return "checkConcurrentCallsInCollectc"
+
+-- | Applicatives that nest a call to a second node: the second term of the inner one is read from the log that the called node
+-- sent, not executed again in the node that replays it
+checkNestedApplicativeOverTwoNodes = loggedc $ do
+      (node0:node1:node2:_) <- local getNodes
+      ttr "------------- checking nested applicatives over two nodes ----------------"
+      let port = local $ nodePort <$> getMyNode
+          expected = sum (map nodePort [node0, node1, node2])
+      r1 <- (+) <$> runAt node1 ((+) <$> runAt node2 port <*> port) <*> port
+      r2 <- (+) <$> port <*> runAt node1 ((+) <$> port <*> ((+) <$> runAt node2 port <*> pure 0))
+      onAll $ liftIO $ assert (r1 == expected && r2 == expected) $ print ("OK: nested applicative over two nodes", r1, r2)
+      return "checkNestedApplicativeOverTwoNodes"
 
 checkNonSerializableMutableVariables = loggedc $ do
       (node0:node1:node2:node3:_) <- local getNodes

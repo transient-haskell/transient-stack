@@ -90,6 +90,10 @@ mclustered proc = foldNodes (<>) mempty proc
 
 
 -- | crawl the nodes executing the same action in each node and accumulate the results using a binary operator
+--
+-- Known limitation: with the operators of the applicative ('exploreNet') the crawl gives no result through two or more hops, because
+-- an applicative whose term is a remote call that runs another applicative with a remote call does not complete (it fails
+-- the same way with plain @a <*> runAt n1 (b <*> runAt n2 c)@). One hop works.
 foldNet :: Loggable a => (Cloud a -> Cloud a -> Cloud a) -> Cloud a -> Cloud a -> Cloud a
 foldNet op init action = atServer $ do
   ref <- onAll $ liftIO $ newIORef Nothing -- eliminate additional results due to unneded parallelism when using (<|>)

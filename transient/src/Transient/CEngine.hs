@@ -33,7 +33,8 @@ import Control.Exception
 import qualified Data.ByteString.Char8                  as BS
 import qualified Data.ByteString.Lazy.Char8             as BSL
 import Data.String
-import Data.ByteString.Builder (Builder, string7)
+import Data.ByteString.Builder (Builder, string7, toLazyByteString)
+import qualified Data.ByteString.Builder.Internal as BI
 
 import System.IO.Unsafe
 import Data.Time.Clock
@@ -171,6 +172,15 @@ data LogSeg
 
 -- | Log builder made of immutable and mutable segments.
 newtype LogB = LogB [LogSeg]
+
+-- | Convert to 'Builder'. Holes are read each time the builder is run, not when it is built, so the current content is
+-- always serialised.
+renderLogB :: LogB -> Builder
+renderLogB (LogB segs) = foldMap seg segs
+  where
+  seg (Fixed b) = b
+  seg (Wait r)  = BI.builder $ \k br -> readIORef r >>= \b -> BI.runBuilderWith b k br
+  seg (Pending io) = BI.builder $ \k br -> io >>= \l -> BI.runBuilderWith (renderLogB l) k br
 
 type ClosureKey = String
 
@@ -447,6 +457,11 @@ apTransIO mf mx =  do
 
     r1 <- liftIO $ newIORef Nothing     -- value of the first term, the segments that it added to the log, and the thread that got it
     r2 <- liftIO $ newIORef Nothing     -- the same for the second one
+    -- the second term starts once: the thread that replays the first term (it holds the log that follows) and the one that
+    -- left the first term pending compete for it
+    started2 <- liftIO $ newIORef False
+    let claim= liftIO $ atomicModifyIORef' started2 (\b -> (True, not b))
+        whenClaimed act= do ok <- claim; if ok then act else empty
 
     let restoreflag= modify $ \s -> s{isApplicative= isapp}
         setLog segs h= modify $ \s -> s{mfLog= (mfLog s){partLog= LogB segs, hashClosure= h}}
@@ -465,8 +480,22 @@ apTransIO mf mx =  do
           setHash hL
           mr <- liftIO (readIORef r2)
           case mr of
-                Nothing      -> empty
                 Just (x, rd) -> do join ld rd; return $ f x
+                -- In a replay the first term can be resolved in a thread that holds the log that follows (the one that goes on
+                -- after the continuation point of a call to a node), while the thread that started the node is left in
+                -- 'Remote' mode and does not go on with the second term. The second term runs here, once the buffer has
+                -- skipped what the first term already wrote
+                Nothing      -> do
+                  replaying <- gets (recover . mfLog)
+                  if not replaying then empty else whenClaimed $ do
+                    let own= BSL.toStrict . toLazyByteString . renderLogB $ LogB ld
+                    ParseContext _ buf _ <- gets parseContext
+                    let marked= BS.pack "e/" <> own
+                        skip | marked `isPrefixOfL` buf = marked
+                             | otherwise                    = own
+                    when (not (BS.null skip) && skip `isPrefixOfL` buf) $
+                       modify $ \st -> st{parseContext= (parseContext st){buffer= BSL.drop (fromIntegral (BS.length skip)) buf}}
+                    runSync ld
 
         xparallel= do
           tr "xparallel"
@@ -476,13 +505,13 @@ apTransIO mf mx =  do
                   p <- gets execMode
                   tr ("EXECMODE",p)
                   -- the first term may be being executed in parallel and will give its result later
-                  if p== Serial then empty else runR
+                  if p== Serial then empty else whenClaimed runR
                 Just (_, ld, t) -> do
                   me <- liftIO myThreadId
                   -- the first term finished in this thread: its segments are already in the log, the second term goes
                   -- on after them and only the hash is normalised. Otherwise (it finished in another thread while this
                   -- one was starting) the log of this thread has to be rebuilt.
-                  if t == me then runSync ld else runR
+                  if t == me then whenClaimed (runSync ld) else whenClaimed runR
 
         runSync ld= do
           x <- mx
@@ -516,11 +545,31 @@ apTransIO mf mx =  do
             Nothing      -> empty
             Just (f, ld, _) -> do join ld rd; return $ f x
 
-    r <-  (fparallel <|> xparallel) <|> (restoreflag >> setHash hEnd >> empty)
+    -- The alternatives of the engine do not depend on the mode: after a first term that was replayed through a call to
+    -- another node, the thread comes back in 'Remote' mode (the 'teleport' of the replay marks it) and '<|>' would not run
+    -- the second term. The second term belongs to the caller: it starts without the mark that the first term left, so that
+    -- the thread that completes the node is not silenced. If it does not complete, the mark stays: the alternatives that
+    -- follow must not run.
+    wasRemote <- gets $ \s -> execMode s == Remote
+    let orElse x y= TransC $ \k -> do
+                       mr <- runContT x $ \a -> Just <$> k a
+                       case mr of
+                         Nothing -> runContT y k
+                         Just r  -> return r
+        xparallelUnmarked= do
+          after <- gets execMode
+          when (after == Remote && not wasRemote) $ modify $ \s -> s{execMode= Parallel}
+          xparallel `orElse` (modify (\s -> s{execMode= after}) >> empty)
+
+    r <-  (fparallel `orElse` xparallelUnmarked) `orElse` (restoreflag >> setHash hEnd >> empty)
     restoreflag
     return r
 
 
+
+-- | Is the strict string a prefix of the lazy one?
+isPrefixOfL :: BS.ByteString -> BSL.ByteString -> Bool
+isPrefixOfL p l= BSL.fromStrict p `BSL.isPrefixOf` l
 
 -- | stop the current computation and does not execute any alternative computation
 fullStop :: TransIO stop
