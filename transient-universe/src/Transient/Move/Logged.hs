@@ -761,8 +761,19 @@ processMessage s1@(SessionId ss1) closl s2 closr mlog deleteClosure = do
             Just (SessionId ssrc) -> processMessage (SessionId $ BSS.concat [BSS.pack "#", ssrc, BSS.pack "-", ss1]) closl s2 closr mlog deleteClosure
             Nothing -> case mcont of
                 Nothing -> do
-                  errClosure conn s1 closl
-                  return Nothing
+                  -- a browser that already has a session asks for an input of session 0 (the start of the flow): the
+                  -- user starts the flow again, in its session
+                  cdata <- liftIO $ readIORef $ connData conn
+                  start <- liftIO $ atomically $ readDBRef (getDBRef (kLocalClos sessionId0 closl) :: DBRef LocalClosure)
+                  let http = case cdata of
+                        Just HTTP2Node{}  -> True
+                        Just HTTPS2Node{} -> True
+                        _                 -> False
+                  if http && isJust start && s1 /= sessionId0
+                    then processMessage (SessionId $ BSS.concat [BSS.pack "#0-", ss1]) closl s2 closr mlog deleteClosure
+                    else do
+                      errClosure conn s1 closl
+                      return Nothing
 
                 Just LocalClosure {localCont = Nothing} -> do
                   tr "RESTORECLOSuRE"

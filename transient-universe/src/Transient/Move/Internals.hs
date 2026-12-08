@@ -87,6 +87,7 @@ import qualified Data.ByteString.Lazy                   as BL
 #endif
 
 import Control.Monad
+import Text.Read (readMaybe)
 import Control.Monad.State
 import Control.Monad.Fail
 import Control.Exception hiding (onException,try)
@@ -1013,7 +1014,7 @@ msend con bs = do
       Just (HTTP2Node _ sock _ _) -> liftIO $ (modifyMVar_ blocked (const $ do
             tr "HTTP2NODE SEND"
             -- nothing is written after the end of the response: it would be taken as part of the next one
-            open <- M.member (idConn con') <$> readIORef responses
+            open <- Set.member (idConn con') <$> readIORef responses
             when open $ do
               -- the headers of the response are still open: they are closed by the first thing that is not a header
               closeHeadersUnless (BS.isPrefixOf "Set-Cookie:" bs) (idConn con') sock
@@ -1027,7 +1028,7 @@ msend con bs = do
 
       Just (HTTPS2Node ctx) -> liftIO $ modifyMVar_ blocked (const $ do
             tr "HTTPS2NODE SEND"
-            open <- M.member (idConn con') <$> readIORef responses
+            open <- Set.member (idConn con') <$> readIORef responses
             when open $ sendTLSData ctx $ bs -- <> "\r\n"
             TOD time _ <- getClockTime
             return $ Just time)
@@ -1138,6 +1139,7 @@ parallelReadHandler conn = do
       tr "EXTRACTPACKET"
       len <- int <|>  nomore
       tr ("extractPacket",len)
+      when (len > maxMessage) $ mclose conn >> empty
 
       tr ("LEN",len)
       str <- tTake (fromIntegral len)
@@ -1146,15 +1148,15 @@ parallelReadHandler conn = do
 
       abduce
       setParseString str
-      deserialize <|> (error $ show ("mread: BAD MESSAGE: error deserializing",  str))
+      deserialize <|> (tr ("mread: BAD MESSAGE: error deserializing",  str) >> empty)
 
     nomore = do
       s <- getParseBuffer
       if BS.null s
         then empty
         else do
-            error $ show
-              ("malformed data received: Int expected, received: ",  s)
+            tr ("malformed data received: Int expected, received: ",  s)
+            mclose conn >> empty
 
 
 getWebServerNode :: TransIO Node
@@ -1200,6 +1202,11 @@ mclose con= do
 #ifndef BROWSER
 -- connection cookie
 rcookie= unsafePerformIO $ newIORef $ BS.pack "cookie1"
+
+-- | The largest message or body that is read from a connection: what a peer announces is not trusted to
+-- reserve memory
+maxMessage :: Int
+maxMessage = 16 * 1024 * 1024
 #endif
 
 
@@ -1499,6 +1506,7 @@ parseBody headers = r
       Just "chunked" ->  dechunk |-  deserialize
       _ -> case fmap (read . BC.unpack) $ lookup "Content-Length" headers of
         Just length -> do
+          when (fromIntegral length > maxMessage) empty
           msg <- tTake length
           tr ("parseBody: not chunked message", length)
           withParseString msg deserialize
@@ -1648,12 +1656,16 @@ mconnect node' = exclusiveCon $ do
 connectTo' :: Int -> NS.HostName -> NS.ServiceName -> IO NS.Socket
 connectTo' bufSize host port = do
   -- tr ("HOSTPORT", host, port)
-  addr <- resolve
-  open addr
+  addrs <- resolve
+  tryAll addrs
   where
     resolve = do
       let hints = NS.defaultHints {NS.addrSocketType = NS.Stream}
-      head <$> NS.getAddrInfo (Just hints) (Just host) (Just port)
+      NS.getAddrInfo (Just hints) (Just host) (Just port)
+    -- a name like "localhost" may resolve to ::1 first while the server listens on IPv4 only: try each address in order
+    tryAll [addr]      = open addr
+    tryAll (addr:rest) = open addr `catch` \(_ :: SomeException) -> tryAll rest
+    tryAll []          = ioError $ userError $ "can not resolve " <> host
     open addr = bracketOnError (NS.openSocket addr) NS.close $ \sock -> do
       NS.setSocketOption sock NS.RecvBuffer bufSize
       NS.setSocketOption sock NS.SendBuffer bufSize
@@ -1767,6 +1779,8 @@ listen node@(Node _ port _ _) =  do
   onException $ \(e :: SomeException) -> ttr e
 
   mlog <-  listenNew (show port) conn <|> listenResponses :: TransIO (StreamData NodeMSG)
+  -- a request for a closure that does not exist is served by no computation: its response ends here
+  onException $ \(_ :: CloudException) -> getSData >>= endResponse
   execLog mlog
 
 
@@ -1868,8 +1882,10 @@ listenNew port conn' = do
   case (method, uri) of
     ("CLOS", hisCookie) -> do
       conn <- getSData
-      let host = BC.unpack $ fromMaybe (error "no host in header") $ lookup "Host" headers
-          port = read $ BC.unpack $ fromMaybe (error "no port in header") $ lookup "Port" headers
+      (host, port) <- maybe empty return $ do
+        h <- lookup "Host" headers
+        p <- lookup "Port" headers >>= readMaybe . BC.unpack
+        return (BC.unpack h, p)
       remNode' <- liftIO $ createNode host port
       tr ("Connection received from", remNode')
 
@@ -1877,8 +1893,6 @@ listenNew port conn' = do
       let remNode = remNode' {connection = Just rc}
 
       liftIO $ writeIORef (remoteNode conn) $ Just remNode
-      tr ("ADDED NODE", remNode)
-      addNodes [remNode]
 
       myCookie <- liftIO $ readIORef rcookie
       tr (myCookie,hisCookie)
@@ -1886,10 +1900,13 @@ listenNew port conn' = do
         then do
           sendRaw conn "NOK"
           mclose conn
-          error "connection attempt with bad cookie"
+          empty
         else do
           tr "sending OK"
           sendRaw conn "OK" --    !> "CLOS detected"
+          -- only a node that knows the cookie is added to the nodes
+          tr ("ADDED NODE", remNode)
+          addNodes [remNode]
           tr ("listenNew REMOTE NODE", unsafePerformIO $ readIORef $ remoteNode conn, idConn conn )
 
           -- when the other node closes the connection (it fell), the reader finishes: the connection is marked as
@@ -1930,6 +1947,7 @@ listenNew port conn' = do
                     <$> (transient $ return (lookup "Content-Length" headers))
                   )
                   <|> return 0
+              when (fromIntegral len > maxMessage) empty
               log' <- case lookup "Content-Type" headers of
                 Just "application/json" -> do
                   let toDecode = BS.take len str
@@ -2081,11 +2099,8 @@ listenNew port conn' = do
               -- go inside them: the first thing sent that is not a header (or 'closeHeaders') ends them
               liftIO $ SBSL.sendAll sock $ "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n"
               liftIO $ atomicModifyIORef' openHeaders $ \hs -> (Set.insert (idConn conn) hs, ())
-              -- the response is ended by the first output of the computation that responds, when no thread of it is running (see
-              -- 'Transient.Move.Web'). A request that produces no output takes no charge of it: it is ended when no thread
-              -- remains in the computation of the request
-              liftIO $ atomicModifyIORef' responses $ \m -> (M.insert (idConn conn) Unanswered m, ())
-              onFinish' False $ const $ endResponse Unanswered conn
+              -- the response is open until the computation that serves the request ends it (see 'Transient.Move.Web.endWithResponse')
+              liftIO $ atomicModifyIORef' responses $ \m -> (Set.insert (idConn conn) m, ())
               return $ SMore $ ClosureData (ClosureId remoteClosure)  (SessionId s1)  (ClosureId thisClosure)  (SessionId s2)  [Fragment $ fixed $ lazyByteString requestString]
   where
 
@@ -2242,26 +2257,18 @@ closeHeaders con= do
     Just (HTTP2Node _ sock _ _) -> liftIO $ closeHeadersUnless False (idConn con) sock
     _ -> return ()
 
--- | Who ends an open response.
-data ResponseState
-  = Unanswered   -- ^ nothing has been sent: it is ended when no thread remains in the computation of the request
-  | Answering    -- ^ when the computation that responds has no running thread ('Transient.Move.Web')
-  | Streaming    -- ^ when its stream finishes ('Transient.Move.Web.mstream')
-  deriving Eq
-
--- | The responses that have not ended, by connection.
+-- | The connections with an open HTTP response: it has not ended.
 {-# NOINLINE responses #-}
-responses :: IORef (M.Map Int ResponseState)
-responses= unsafePerformIO $ newIORef M.empty
+responses :: IORef (Set.Set Int)
+responses= unsafePerformIO $ newIORef Set.empty
 
--- | End the response of the connection, if it is open and in that state: the headers, if they are still open, and the last
+-- | End the response of the connection, if it is open: the headers, if they are still open, and the last
 -- chunk. The connection stays open for the next request, unless the client asked to close it.
-endResponse :: ResponseState -> Connection -> TransIO ()
-endResponse state conn= do
+endResponse :: Connection -> TransIO ()
+endResponse conn= do
   let cid= idConn conn
   close <- liftIO $ modifyMVar (isBlocked conn) $ \time -> do
-    mine <- atomicModifyIORef' responses $ \m ->
-              if M.lookup cid m == Just state then (M.delete cid m, True) else (m, False)
+    mine <- atomicModifyIORef' responses $ \m -> (Set.delete cid m, Set.member cid m)
     cdata <- readIORef $ connData conn
     close <- if not mine then return False else
       (case cdata of
@@ -2557,7 +2564,6 @@ servePage (method, uri, headers :: NWS.Headers) = do
       case mcontent of
         Just content -> do
           let mime = defaultMimeLookup $ decodeUtf8 file
-          cook <- liftIO $ readIORef rcookie
           -- Generar 'state' cookie estable por navegador si no existe.
           -- Garantiza que todos los requests del mismo navegador usen
           -- el mismo httpnode, permitiendo que addNodes mergee conexiones.
@@ -2570,10 +2576,7 @@ servePage (method, uri, headers :: NWS.Headers) = do
                 <> BS.pack (show $ BL.length content)
                 <> "\r\n"
                 <> stateHdr
-                <> "Set-Cookie:"
-                <> "cookie="
-                <> cook
-                <> "\r\n\r\n"
+                <> "\r\n"
                 <> content
         Nothing ->
           sendRawRecover conn $

@@ -20,7 +20,7 @@ out = moutput
 main :: IO ()
 main = void $ keep $ initNode $ do
   step "start"
-  seqCase <|> altCase <|> chainsCase <|> outBranchCase <|> lateCase <|> applCase <|> nestedCase <|> streamCase
+  seqCase <|> altCase <|> mixCase <|> chainsCase <|> outBranchCase <|> lateCase <|> applCase <|> nestedCase <|> streamCase
 
   where
   -- monadic
@@ -32,6 +32,13 @@ main = void $ keep $ initNode $ do
   altCase = do
     step "b1" <|> step "b2"
     step "b-after"
+  -- a monadic chain of statements, several of them alternatives
+  mixCase = do
+    step "m1"
+    step "m2a" <|> step "m2b"
+    step "m3"
+    step "m4a" <|> step "m4b"
+    out "m done"
   -- alternative of two chains
   chainsCase = (do step "c1"; step "c2"; out "c done") <|> (do step "d1"; step "d2"; out "d done")
   -- a branch that only responds, and the other that waits

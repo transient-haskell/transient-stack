@@ -105,7 +105,7 @@ executable monitorService
 
 
     default-language: Haskell2010
-    ghc-options: -w  -O0 
+    ghc-options: -w  -O0 -threaded 
     
 
 -- executable executor
@@ -308,6 +308,21 @@ executable assert-tests
             old-time
         -- several cores: the races of the concurrent calls (checkConcurrentCalls) do not show with one
         ghc-options: -w -O0 -threaded "-with-rtsopts=-N4"
+        default-language: Haskell2010
+
+-- Combinations of minput (monadic, alternative, applicative, streams): every response must end by itself.
+-- Driven with curl by tests/distributed/runcombos.py
+--
+--   minputcombos -p start/127.0.0.1/9350 &
+--   python3 tests/distributed/runcombos.py 9350
+executable minputcombos
+        hs-source-dirs: tests
+        main-is: MinputCombos.hs
+        build-depends:
+            base > 4 && < 5,
+            transient == 0.9.0.2,
+            transient-universe
+        ghc-options: -w -O0 -threaded
         default-language: Haskell2010
 
 -- The distributed tests of assert-tests, each one in four nodes of the same machine. See tests/distributed/RunDistributed.hs

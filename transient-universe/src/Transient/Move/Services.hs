@@ -52,6 +52,7 @@ import Control.Applicative
 import Control.Concurrent(threadDelay)
 import Control.Exception hiding(onException)
 import Data.IORef
+import qualified Network.Socket as NS
 import Control.Monad(when)
 import Data.Typeable
 import System.Random
@@ -156,6 +157,11 @@ requestInstance service num=  loggedc $ do
                   continue
                   startMonitor
 
+       -- the monitor is started before the call and not after it fails: a call that has failed to connect leaves a connection
+       -- in the pool that the retry does not use well
+       local $ do up <- liftIO monitorIsUp
+                  when (not up) startMonitor
+
        tr ("ENCODE",encode ("",service, num ))
 
        AsJSON nodes <- callService  monitorService $ encode ("",service, num )
@@ -200,8 +206,9 @@ rmonitor= unsafePerformIO $ newMVar ()  -- to avoid races starting the monitor
 startMonitor :: TransIO ()
 startMonitor = liftIO $ do
     -- return () !> "START MONITOR"
-    b <- tryTakeMVar rmonitor
-    when (b== Just ()) $ do
+    b <- tryTakeMVar rmonitor      -- taken for good: only the first caller launches the monitor
+    if b /= Just () then threadDelay 500000   -- already launched: give it time to open its port before the retry
+     else do
 
         r <- findExecutable "monitorService"
         if ( r == Nothing)
@@ -212,11 +219,22 @@ startMonitor = liftIO $ do
                   (_,_,_,h) <- createProcess $ (shell $ "monitorService -p start/localhost/"++ show monitorPort ++ " > monitor.log 2>&1"){std_in=NoStream}
 
                   writeIORef monitorHandle $ Just h
-                  putMVar rmonitor ()
+                  waitMonitor 100        -- until it accepts connections: the callers that retry find it listening
 
 
 
 monitorHandle= unsafePerformIO $ newIORef Nothing
+
+-- | The monitor is running when its port accepts connections.
+monitorIsUp :: IO Bool
+monitorIsUp= (connectTo' 1024 "localhost" (show monitorPort) >>= NS.close >> return True) `catch` \(_ :: IOException) -> return False
+
+-- | Wait, up to @n@ tenths of a second, until the monitor accepts connections.
+waitMonitor :: Int -> IO ()
+waitMonitor 0= return ()
+waitMonitor n= do
+  up <- monitorIsUp
+  when (not up) $ threadDelay 100000 >> waitMonitor (n-1)
 
 -- | Kill the monitor process started by 'startMonitor', if any.
 endMonitor= do

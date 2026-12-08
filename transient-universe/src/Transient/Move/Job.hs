@@ -118,7 +118,7 @@ jobWith scoped mname  =  local  $ sandboxData (ofType:: PrevClos) $ do
 
 
   myNode <- getMyNode
-  let this= Job thisclos myNode Nothing scoped
+  let this= Job { jobClosure = thisclos, jobNode = myNode, jobError = Nothing, jobScoped = scoped }
   liftIO $ atomically $ newJob this
 
   setData  this

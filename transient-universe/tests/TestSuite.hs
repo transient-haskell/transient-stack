@@ -81,7 +81,7 @@ interactive= do
                return $ tail ns
 
     
-exitIt= onAll $ exit (Nothing  :: Maybe SomeException)
+exitIt= onAll $ exit ()
 
 batchTest= do
           n <- local getMyNode

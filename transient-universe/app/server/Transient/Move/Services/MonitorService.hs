@@ -125,7 +125,7 @@ returnInstances = do
                 let n= num - length nodes
                 if n <= 0 then return $ take num nodes
                     else  return nodes <> requestInstall ident service n
-    moutput r -- minput "" r :: Cloud()
+    moutput [r]
     where
 
     requestInstall :: String -> Service -> Int -> Cloud [ Node]
@@ -332,33 +332,29 @@ networkExecuteStreamIt expr = do
       err r= err where    (_,_,Just err,_)= r
       handle r= h where   (_,_,_,h)= r
 
+      -- reads the lines in a single thread, in order: each line is processed before the next is read
       watch :: Handle -> TransIO String
       watch h=   do
         abduce
-        mline  <- threads 1 $ (parallel $  (SMore <$> hGetLine' h) `catch` \(e :: SomeException) -> return SDone)
-        case mline of
-           SDone -> empty
-           SMore line ->  return line
-
+        readLines
         where
+        readLines= do
+           mline <- liftIO $ (Just <$> hGetLine' h) `catch` \(e :: SomeException) -> return Nothing
+           case mline of
+             Nothing   -> empty
+             Just line -> return line <|> readLines
 
+        -- a line, or what has been written so far when no more is ready (a prompt has no line feed). It blocks in the read, not
+        -- polling: the thread that reads is idle while there is nothing to read, and it can be killed
         hGetLine' h= do
-          buff <- newIORef []
-          getMore buff
-
+          c <- hGetChar h
+          if c == '\n' then return [] else more [c]
           where
-
-          getMore buff= do
-            b <- hWaitForInput h 10
-            if not b
-                then do
-                   r <-readIORef buff
-                   if null r then getMore buff else return r
-                else do
-                      c <- hGetChar h
-                      if c== '\n' then readIORef buff else do
-                        modifyIORef buff $ \str -> str ++ [c]
-                        getMore buff
+          more acc= do
+            ready <- hReady h `catch` \(e :: IOException) -> return False
+            if not ready then return $ reverse acc else do
+              c <- hGetChar h
+              if c == '\n' then return $ reverse acc else more (c:acc)
 
       watchExitError r= do    -- make it similar to watch
         abduce

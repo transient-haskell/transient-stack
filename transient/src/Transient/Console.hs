@@ -333,7 +333,10 @@ inputLoop =
     when (not $ null prompt) $  do lockOut $ putStr prompt; hFlush stdout
 
     inputLoop
- `catch` \(SomeException _) -> inputLoop
+ `catch` \(SomeException e) -> -- the end of the input (stdin closed) ends the loop: there is nothing more to read
+        case fromException (SomeException e) of
+          Just ioe | isEOFError ioe -> return ()
+          _ -> inputLoop
 
 
 {-# NOINLINE rdefault #-}
@@ -514,8 +517,8 @@ processLine line' = liftIO $ do
 
 keep :: Typeable a => TransIO a -> IO (Either String a)
 keep mx = do
-  isTerminal <- hIsTerminalDevice stdout
-  when isTerminal $ liftIO $ hSetBuffering stdout LineBuffering
+  -- line buffering also when stdout is a pipe or a file: the monitor reads the output of the programs it launches line by line
+  hSetBuffering stdout LineBuffering
   rexit <- newEmptyMVar
   putStrLn banner
   -- void $ 

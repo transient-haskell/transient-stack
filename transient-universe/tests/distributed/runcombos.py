@@ -37,6 +37,8 @@ def case(name, steps):
 case("seq",    [("a1/u", ["a2"]), ("a2/u", ["a-end"]), ("a-end/u", [])])
 case("alt1",   [("b1/u", ["b-after"]), ("b-after/u", [])])
 case("alt2",   [("b2/u", ["b-after"]), ("b-after/u", [])])
+case("mix1",   [("m1/u", ["m2a", "m2b"]), ("m2a/u", ["m3"]), ("m3/u", ["m4a", "m4b"]), ("m4a/u", ["m done"])])
+case("mix2",   [("m1/u", ["m2a", "m2b"]), ("m2b/u", ["m3"]), ("m3/u", ["m4a", "m4b"]), ("m4b/u", ["m done"])])
 case("chainC", [("c1/u", ["c2"]), ("c2/u", ["c done"])])
 case("chainD", [("d1/u", ["d2"]), ("d2/u", ["d done"])])
 case("outbr",  [("e1/u", ["e hello", "e2"]), ("e2/u", ["e done"])])

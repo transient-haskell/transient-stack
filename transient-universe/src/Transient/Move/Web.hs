@@ -52,6 +52,7 @@ import Data.Char
 import Data.Default
 import Data.IORef
 import qualified Data.Map as M
+import qualified Data.Set as Set
 import Data.Maybe
 import Data.TCache hiding (onNothing)
 import qualified Data.TCache.DefaultPersistence as TC
@@ -81,8 +82,6 @@ import Data.Word (Word64)
 import Text.Read (readMaybe)
 
 import Control.Exception hiding(try,onException)
-
-data InitSendSequence = InitSendSequence
 
 type ShowIt= Bool
 data Publishing = Publishing ShowIt [String]
@@ -257,7 +256,7 @@ minput (ident :: String) msg' = onAll $ sandboxData (ofType :: ClosToRespond) $ 
                 -- A replay does not send the description. But a request is waiting for it when there is an open response and
                 -- nothing is left to replay, even if the continuation that serves it was created by a replay (after a restart)
                 -- and keeps the 'recover' flag
-                waiting <- liftIO $ M.member (idConn conn) <$> readIORef responses
+                waiting <- liftIO $ Set.member (idConn conn) <$> readIORef responses
                 when (visible && (not (recover log) || waiting && null (restLog log))) $ do
                   msend conn $ jsonChunk $ str "{ \"msg\":" <>  msg <> str ", \"req\":" <> encode httpreq <> str "}"
                 tr "after msend"
@@ -277,8 +276,15 @@ minput (ident :: String) msg' = onAll $ sandboxData (ofType :: ClosToRespond) $ 
             return r
 
             
-      delRState InitSendSequence
       delState IsCommand
+      -- the computation that serves the request hangs from this endpoint, not from the thread that received the request: the
+      -- response is ended when this computation has nothing to run
+      conn' <- tryState
+      mdata <- liftIO $ readIORef $ connData conn'
+      case mdata of
+        Just (HTTP2Node {})  -> endWithResponse conn'
+        Just (HTTPS2Node {}) -> endWithResponse conn'
+        _ -> return ()
       return result `asTypeOf` return (type1 response)
 
       where
@@ -580,13 +586,15 @@ mstream stream = do
     when (not $ recover log) $ do
       node <- liftIO $ readIORef $ remoteNode conn
       previous <- liftIO $ do
-        atomicModifyIORef' responses $ \m -> (M.adjust (const Streaming) (idConn conn) m, ())
+        atomicModifyIORef' streams $ \m -> (Set.insert (idConn conn) m, ())
         atomicModifyIORef' sessionStreams $ \m -> case node of
           Just n  -> (M.insert (nodeHost n) conn m, M.lookup (nodeHost n) m)
           Nothing -> (m, Nothing)
-      forM_ previous $ \p -> when (idConn p /= idConn conn) $ endResponse Streaming p
+      forM_ previous $ \p -> when (idConn p /= idConn conn) $ endResponse p
       -- in a thread of its own: the finish must see only the stream, not the listeners of the other alternatives
-      onFinish $ const $ endResponse Streaming conn
+      onFinish $ const $ do
+        liftIO $ atomicModifyIORef' streams $ \m -> (Set.delete (idConn conn) m, ())
+        endResponse conn
   stream
 
 -- | Send a raw JSON fragment over the current chunked HTTP connection.
@@ -595,21 +603,19 @@ sendFragment :: BS.ByteString -> TransIO ()
 sendFragment tosend = do
   conn <- tryState
   conn' <- ensureWebConn conn
-  endWithResponse conn'
   msend conn' $ jsonChunk tosend
 
--- | The first output of the computation that responds to a request takes the charge of ending the response: it ends when
--- no thread of that computation is running. A thread that only waits (the next 'minput', for example) does not count, so a
--- chain of 'minput's ends each response, and the alternatives share one response. The next request starts again
--- ('minput' removes the mark when it receives it).
+-- | The connections whose response is a stream ('mstream'): it is not ended when there is no thread to run.
+{-# NOINLINE streams #-}
+streams :: IORef (Set.Set Int)
+streams= unsafePerformIO $ newIORef Set.empty
+
+-- | End the response of the request when the computation that serves it has no thread to run. A thread that only waits for
+-- an event (the next 'minput', for example) does not count. A stream is ended by its own finish ('mstream').
 endWithResponse :: Connection -> TransIO ()
-endWithResponse conn= do
-  mark <- getRData :: TransIO (Maybe InitSendSequence)
-  when (isNothing mark) $ do
-    liftIO $ atomicModifyIORef' responses $ \m ->
-      (M.adjust (\s -> if s == Unanswered then Answering else s) (idConn conn) m, ())
-    onWaitThreads $ const $ endResponse Answering conn
-    setRState InitSendSequence
+endWithResponse conn= onWaitThreads $ const $ do
+  stream <- liftIO $ Set.member (idConn conn) <$> readIORef streams
+  when (not stream) $ endResponse conn
 
 -- | A chunk of the response with one JSON value. The value ends with a line feed: a client that reads the response as a
 -- stream (the browser does) does not see where a chunk ends, so two numbers sent one after the other would be read as one.
