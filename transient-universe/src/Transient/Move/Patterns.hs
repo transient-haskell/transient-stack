@@ -15,6 +15,8 @@
 module Transient.Move.Patterns
   ( -- * In all the nodes
     clustered, mclustered
+    -- * In a list of nodes (defined in "Transient.Move.Internals")
+  , foldNodes, foldNodes'
     -- * In the whole network
   , foldNet, exploreNet, exploreNetUntil
     -- * Relays
