@@ -80,5 +80,7 @@ expect "files: the closures of the path to a job are all stored" 'n1 during: clo
 
 expect "federated: two peers, three workers announced at runtime, every peer gets all the aggregates" 'n0: .*\[11002,11003\];;n0: .*\[11004\];;n1: .*\[11002,11003\];;n1: .*\[11004\];;errors: $' ./runfederated.sh fed federated 11000
 
+expect "connect': a node that connects with add/.../y and the nodes of the other end get to know each other" 'n0: \[11100,11101,11102\];;n1: \[11100,11101,11102\];;n2: \[11100,11101,11102\];;errors: $' ./runconnect.sh conn connectnodes 11100
+
 echo "$((n - FAILS)) of $n scenarios passed"
 exit $FAILS

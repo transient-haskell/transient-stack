@@ -114,6 +114,11 @@ receive1 ::  Bool -> LocalClosure -> TransIO ()
 -- the first parameter is True when the endpoint is the one of a teleport (it has no name): only then the session of the
 -- responses is adopted. The named endpoints (minput) keep the session
 receive1  isTeleport lc = do
+  -- a request of another node arrives at the root closure, from the network or from the storage (a job that is launched
+  -- again): the execution goes on in the session of the caller (see 'Transient.Move.Internals.callerSession'). The web
+  -- sessions are not adopted
+  let adoptSession s2@(SessionId s) = when (localClos lc == closureId0 && '~' `BSS.elem` s) $
+        void $ modifyState' (\pc -> pc {pnewSession = Just s2}) (noExState "receive1")
   guard (isJust  $ localEvar lc) <|> error "receive: No EVar"
   conn <- tryState
 
@@ -159,6 +164,7 @@ receive1  isTeleport lc = do
                                            map  $ mfData st }
       
       setData conn'{calling= calling conn}
+      adoptSession s2
 
       -- a closure within an applicative term can not be the last one: the other term would not be resolved there
       when isfromremote $ do
@@ -196,6 +202,7 @@ receive1  isTeleport lc = do
 
 
       setData conn'{calling= calling conn}
+      adoptSession s2
       setLog (idConn conn') logs s2 closr
 
 

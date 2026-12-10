@@ -424,6 +424,7 @@ wormhole node (Cloud comp) =  local $  do
                 setData conn{connData= rself, remoteNode= rnode, calling= True}
                 comp
           else do
+            callerSession my
             (prevprevclos,idconn,r) <-
                  sandboxData (ofType :: ClosToRespond) $
                  sandboxData (ofType :: Connection)    $ do
@@ -468,6 +469,19 @@ wormhole node (Cloud comp) =  local $  do
         -- The remote computation should'nt execute alternative computations afterwards (problemsol 12)
         comp  <|> (modify (\s -> s {execMode = Remote}) >> empty)
 
+
+-- | The closures of a call have the same name and session in the two nodes. The names depend only on the position in the
+-- program, so a node that calls from the session 0 starts the session @host:port~0@: otherwise its closures would be the
+-- same than the ones that it creates when it serves a call of other node at the same point of the program. The called
+-- node adopts the session when the request arrives (see 'receive1').
+callerSession :: Node -> TransIO ()
+callerSession my = do
+  s@(SessionId original) <- getSession
+  when (s == sessionId0 && not isBrowserInstance) $ do
+    -- '-' separates the parts of the key of a closure and of a jump between sessions
+    let host = map (\c -> if c == '-' then '_' else c) (nodeHost my)
+        own  = SessionId $ BC.pack (host <> ":" <> show (nodePort my) <> "~") <> original
+    void $ modifyState' (\pc -> pc {pnewSession = Just own}) (noExState "wormhole")
 
 -- | set synchronous remote invocations 
 -- this is necessary when data is transfered very fast from node to node in a stream non-deterministically
@@ -2262,6 +2276,19 @@ closeHeaders con= do
 responses :: IORef (Set.Set Int)
 responses= unsafePerformIO $ newIORef Set.empty
 
+-- | The connections whose response is not ended when there is no thread to run: the ones of a stream ('mstream') and
+-- the ones that wait for the computation that goes on with them ('Transient.Move.Job.collectc').
+{-# NOINLINE keptResponses #-}
+keptResponses :: IORef (Set.Set Int)
+keptResponses= unsafePerformIO $ newIORef Set.empty
+
+-- | End the response of the request when the computation that serves it has no thread to run. A thread that only waits for
+-- an event (the next 'minput', for example) does not count. A kept response is ended by who keeps it.
+endWithResponse :: Connection -> TransIO ()
+endWithResponse conn= onWaitThreads $ const $ do
+  kept <- liftIO $ Set.member (idConn conn) <$> readIORef keptResponses
+  when (not kept) $ endResponse conn
+
 -- | End the response of the connection, if it is open: the headers, if they are still open, and the last
 -- chunk. The connection stays open for the next request, unless the client asked to close it.
 endResponse :: Connection -> TransIO ()
@@ -2866,73 +2893,43 @@ setConnectionIn node = do
 -- | Reconcile the list of nodes in the cluster using a remote node already
 -- part of the cluster. Reconciliation end up in each node in the cluster
 -- having  the same list of nodes.
+--
+-- The remote node only adds the nodes of the caller and returns its own list. The caller then gives the union of both
+-- to every node of both clusters, so all the calls are of a single hop.
 connect' :: Node -> Cloud ()
 connect' remotenode = loggedc $ do
   nodes <- local getNodes
   localIO $ putStr "connecting to: " >> print remotenode
 
-  newNodes <- runAt remotenode $ interchange nodes
+  theirNodes <- runAt remotenode $ interchange nodes
 
-  --return ()                                                              !> "interchange finish"
+  let remote : rest = theirNodes
+      others = [n | n <- rest \\ nodes, take 1 (nodeServices n) == take 1 (nodeServices remote)]
+      allNodes = nub $ remotenode : rest ++ nodes
 
-  -- add the new  nodes to the local nodes in all the nodes connected previously
-
-  let toAdd = remotenode : Prelude.tail newNodes
-  foldNodes' nodes (<>) mempty $
-    local $ do
-      liftIO $ putStr "New nodes: " >> print toAdd -- !> "NEWNODES"
-      addNodes toAdd
+  foldNodes' (nodes ++ others) (<>) mempty . local $ addNodes allNodes
   where
-    -- receive new nodes and send their own
-    interchange nodes =
-      do
-        newNodes <- local $ do
-          conn@Connection {remoteNode = rnode} <-
-            getSData
-              <|> error ("connect': need to be connected to a node: use wormhole/connect/listen")
+    -- receive the nodes of the caller and send our own
+    interchange nodes = local $ do
+      conn@Connection {remoteNode = rnode} <-
+        getSData
+          <|> error ("connect': need to be connected to a node: use wormhole/connect/listen")
 
-          -- if is a websockets node, add only this node
-          -- let newNodes = case  cdata of
-          --                  Node2Web _ -> [(head nodes){nodeServices=[("relay",show remotenode)]}]
-          --                  _ ->  nodes
+      callingNode <- fixNode $ Prelude.head nodes
+      liftIO $ writeIORef rnode $ Just callingNode
+      liftIO $ modifyMVar_ (fromJust $ connection callingNode) $ const $ return [conn]
 
-          let newNodes = nodes -- map (\n -> n{nodeServices= nodeServices n ++ [("relay",show (remotenode,n))]}) nodes
-          callingNode <- fixNode $ Prelude.head newNodes
+      liftIO $ putStr "New nodes: " >> print nodes
+      -- add before reading: of two nodes that connect at the same time, the second one sees the first
+      addNodes nodes
 
-          liftIO $ writeIORef rnode $ Just callingNode
-
-          liftIO $ modifyMVar_ (fromJust $ connection callingNode) $ const $ return [conn]
-
-          -- onException $ \(e :: SomeException) -> do
-          --      liftIO $ putStr "connect:" >> print e
-          --      liftIO $ putStrLn "removing node: " >> print callingNode
-          --     --  topState >>= showThreads
-          --      nodes <- getNodes
-          --      setNodes $ nodes \\ [callingNode]
-
-          return newNodes
-
-        oldNodes <- local $ getNodes
-
-        foldNodes (<>) mempty . local $ do
-          liftIO $ putStrLn "New nodes: " >> print newNodes
-
-          addNodes newNodes
-
-        localIO $
-          atomically $ do
-            -- set the first node (local node) as is called from outside
-            --                     tr "HOST2 set"
-            nodes <- readTVar nodeList
-            let nodes' =
-                  (Prelude.head nodes)
-                    { nodeHost = nodeHost remotenode,
-                      nodePort = nodePort remotenode
-                    } :
-                  Prelude.tail nodes
-            writeTVar nodeList nodes'
-
-        return oldNodes
+      liftIO $ atomically $ do
+        -- set the first node (local node) as is called from outside
+        known <- readTVar nodeList
+        let self = Prelude.head known
+            nodes' = self {nodeHost = nodeHost remotenode, nodePort = nodePort remotenode} : Prelude.tail known
+        writeTVar nodeList nodes'
+        return nodes'
 #else
 connect _ _= empty
 connect' _ = empty

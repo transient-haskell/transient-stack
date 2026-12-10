@@ -586,14 +586,14 @@ mstream stream = do
     when (not $ recover log) $ do
       node <- liftIO $ readIORef $ remoteNode conn
       previous <- liftIO $ do
-        atomicModifyIORef' streams $ \m -> (Set.insert (idConn conn) m, ())
+        atomicModifyIORef' keptResponses $ \m -> (Set.insert (idConn conn) m, ())
         atomicModifyIORef' sessionStreams $ \m -> case node of
           Just n  -> (M.insert (nodeHost n) conn m, M.lookup (nodeHost n) m)
           Nothing -> (m, Nothing)
       forM_ previous $ \p -> when (idConn p /= idConn conn) $ endResponse p
       -- in a thread of its own: the finish must see only the stream, not the listeners of the other alternatives
       onFinish $ const $ do
-        liftIO $ atomicModifyIORef' streams $ \m -> (Set.delete (idConn conn) m, ())
+        liftIO $ atomicModifyIORef' keptResponses $ \m -> (Set.delete (idConn conn) m, ())
         endResponse conn
   stream
 
@@ -604,18 +604,6 @@ sendFragment tosend = do
   conn <- tryState
   conn' <- ensureWebConn conn
   msend conn' $ jsonChunk tosend
-
--- | The connections whose response is a stream ('mstream'): it is not ended when there is no thread to run.
-{-# NOINLINE streams #-}
-streams :: IORef (Set.Set Int)
-streams= unsafePerformIO $ newIORef Set.empty
-
--- | End the response of the request when the computation that serves it has no thread to run. A thread that only waits for
--- an event (the next 'minput', for example) does not count. A stream is ended by its own finish ('mstream').
-endWithResponse :: Connection -> TransIO ()
-endWithResponse conn= onWaitThreads $ const $ do
-  stream <- liftIO $ Set.member (idConn conn) <$> readIORef streams
-  when (not stream) $ endResponse conn
 
 -- | A chunk of the response with one JSON value. The value ends with a line feed: a client that reads the response as a
 -- stream (the browser does) does not see where a chunk ends, so two numbers sent one after the other would be read as one.

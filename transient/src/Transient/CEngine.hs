@@ -451,6 +451,8 @@ apTransIO mf mx =  do
     Log{partLog= LogB seg0, hashClosure= hc} <- gets mfLog
     let h0= hashStep hc hashNode
     modify $ \s -> s{mfLog= (mfLog s){hashClosure= h0}}
+    -- what remains to be replayed at the start of the node
+    ParseContext _ buf0 _ <- gets parseContext
     let n0   = length seg0
         hL   = hashStep h0 hashTerm     -- after the first term, whatever its steps
         hEnd = hashStep h0 hashApp      -- after the node
@@ -493,7 +495,10 @@ apTransIO mf mx =  do
                     let marked= BS.pack "e/" <> own
                         skip | marked `isPrefixOfL` buf = marked
                              | otherwise                    = own
-                    when (not (BS.null skip) && skip `isPrefixOfL` buf) $
+                        -- a first term that read its value from this buffer has nothing left to skip: what follows
+                        -- can have the same text (e.g. two terms that return @()@)
+                        consumed = buf0 == BSL.fromStrict own <> buf
+                    when (not consumed && not (BS.null skip) && skip `isPrefixOfL` buf) $
                        modify $ \st -> st{parseContext= (parseContext st){buffer= BSL.drop (fromIntegral (BS.length skip)) buf}}
                     runSync ld
 

@@ -30,6 +30,7 @@ import Control.Exception.Base hiding (onException)
 import Control.Monad
 import Data.List
 import qualified Data.Map as M
+import qualified Data.Set as Set
 import Data.Maybe
 import Data.Typeable
 import Data.IORef
@@ -262,6 +263,8 @@ collectc n delta action= Cloud $ sandboxDataCond preserveCollectFlag $ unCloud $
   initState <- gets withLog
   states <- onAll $ liftIO $ newIORef M.empty
   onAll $ newRState $ CollectJobs []
+  -- the connection of the request that completes the collection, whose response is for what follows it
+  completing <- onAll $ liftIO $ newIORef Nothing
 
   -- liftCloud: only the calling node goes on after the collection. A node that is called inside it replays the path through
   -- the collection and must stop with the response of its endpoint, as with any other collect
@@ -278,8 +281,17 @@ collectc n delta action= Cloud $ sandboxDataCond preserveCollectFlag $ unCloud $
 
             -- add to the list of collect jobs to delete at the end of collect
             Ref ref  <- tryState <|> error "collectc: no state Ref CollectJobs"
-            Just (CollectJobs jobs) <- liftIO $ readIORef ref
-            liftIO $ writeIORef ref $ Just $ CollectJobs $ j:jobs
+            count <- liftIO $ atomicModifyIORef' ref $ \mjobs ->
+                       let jobs= maybe [] (\(CollectJobs js) -> js) mjobs
+                       in (Just $ CollectJobs $ j:jobs, length jobs + 1)
+
+            -- this branch ends here, and with it its thread: without this, the response of the request would be ended
+            -- before the computation that follows the collection could write in it
+            when (count == n) $ do
+              mconn <- getData
+              forM_ mconn $ \conn -> liftIO $ do
+                mine <- atomicModifyIORef' keptResponses $ \k -> (Set.insert (idConn conn) k, not $ Set.member (idConn conn) k)
+                when mine $ writeIORef completing $ Just conn
 
           -- merge all states for the result
           onAll $  do
@@ -299,6 +311,13 @@ collectc n delta action= Cloud $ sandboxDataCond preserveCollectFlag $ unCloud $
         _ -> merged
   modify $ \st -> st{mfData= M.delete (typeOf emptyLog) mergedPrev
                     , mfLog= (mfLog st){restLog= maybe (restLog $ mfLog st) (restLog . unsafeCoerce) $ M.lookup (typeOf emptyLog) merged}}
+
+  -- what follows the collection serves the request that completed it
+  onAll $ do
+    mconn <- liftIO $ atomicModifyIORef' completing $ \c -> (Nothing, c)
+    forM_ mconn $ \conn -> do
+      liftIO $ atomicModifyIORef' keptResponses $ \k -> (Set.delete (idConn conn) k, ())
+      endWithResponse conn
 
   -- remove all the jobs inside  collectc
   CollectJobs js <- onAll $ getRState <|> return (CollectJobs []) 
