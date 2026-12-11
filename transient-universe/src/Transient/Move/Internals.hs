@@ -523,7 +523,11 @@ newSession =  logged $ do
     setSession newSession
     return newSession
    
-genSessionId =  BC.pack <$> replicateM 5 (randomRIO ('a', 'z'))
+-- | A new session id: 8 characters of URL-safe base64. The alphabet has @~@ instead of @-@, which separates the
+-- closure and the session in a key.
+genSessionId =  BC.pack <$> replicateM 8 ((alphabet !!) <$> randomRIO (0, 63))
+  where
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_~" :: String
 
 setSession :: BC.ByteString -> TransIO ()
 setSession s= do

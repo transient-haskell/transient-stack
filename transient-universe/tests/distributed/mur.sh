@@ -3,7 +3,7 @@
 # run 1: alice creates the endpoint (enterguess) and the process ends. run 2: restart in the same directory, invoke it.
 S=$(cd $(dirname $0) && pwd); T=$S/run-$1; P=$2; B=$3; V=$4; SAVE=${5:-saveonexit}; rm -rf $T; mkdir -p $T
 EXTRA=""; [ "$SAVE" = "saveonexit" ] && EXTRA="/saveonexit"
-getc() { curl --raw -siN -m 2 "http://127.0.0.1:$P/$1" | grep -ao 'state=[a-z]*' | head -1 | cut -d= -f2; }
+getc() { curl --raw -siN -m 2 "http://127.0.0.1:$P/$1" | grep -ao 'state=[A-Za-z0-9_~]*' | head -1 | cut -d= -f2; }
 # the response of every call is kept: the messages that the program sends to the client ("msg") are read from it
 c() { curl --raw -sN -m 2 ${2:+-H "Cookie: state=$2"} "http://127.0.0.1:$P/$1" >> $T/curl.out; echo "--- $1" >> $T/curl.out; }
 (cd $T && sleep 30 | timeout 12 $S/$B -p start/127.0.0.1/$P$EXTRA > out1.log 2>&1 &)

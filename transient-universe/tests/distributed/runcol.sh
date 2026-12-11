@@ -11,7 +11,7 @@ sleep 5; c test/b; sleep 3
 # the endpoint "results" has to exist and work after the restart: it is invoked with the session of the call that completed the
 # collection (the cookie comes in the headers of the response, which curl -i shows) and the program leaves a mark when it runs. An endpoint that
 # does not exist leaves none.
-CB=$(grep -aoi 'state=[a-z]*' $T/last.out | head -1 | cut -d= -f2)
+CB=$(grep -aoi 'state=[A-Za-z0-9_~]*' $T/last.out | head -1 | cut -d= -f2)
 c results/u $CB; sleep 2
 # the programs write what they collect to files (the console output of several threads gets mixed up character by character)
 echo "collected: $(cat $T/collected.txt 2>/dev/null | tr -d '\n') results: $(cat $T/reached-results.txt 2>/dev/null | wc -l) called: $(cat $T/results-called.txt 2>/dev/null | wc -l)"
