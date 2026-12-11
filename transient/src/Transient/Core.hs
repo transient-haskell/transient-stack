@@ -2467,6 +2467,27 @@ throwt :: Exception e => e -> TransIO a
 
 throwt =  back . toException
 
+-- | Run the rest of the computation (the continuation @k@) so that any exception in it is thrown again with 'throwt',
+-- with the state that existed at this point: the handlers see it, instead of the one of the point where they were
+-- registered.
+--
+-- > main= keep  $ do
+-- >      onException $ \(e:: SomeException) -> do
+-- >                  v <- tryState <|> return "hello"
+-- >                  liftIO $ print v
+-- >      setState "world"
+-- >      throwtOnException
+-- >      throw $ ErrorCall "asdasd"
+--
+-- It prints "world". Without 'throwtOnException' it prints "hello".
+throwtOnException :: TransIO ()
+throwtOnException = TransC $ \k -> do
+  st <- get
+  -- 'backExceptIO' is 'throwt' in the state @st@
+  (r, st') <- liftIO $ runStateT (k ()) st `catch` backExceptIO st
+  put st'
+  return r
+
 -- | to register exception handlers within the computation passed in the parameter. The handlers defined inside the block do not apply outside
 --
 -- >  onException (e :: ...) -> ...   -- This may be triggered by exceptions anywhere below

@@ -560,7 +560,8 @@ newSession =  logged $ do
    
 -- | A new session id: 8 characters of URL-safe base64. The alphabet has @~@ instead of @-@, which separates the
 -- closure and the session in a key.
-genSessionId =  BC.pack <$> replicateM 8 ((alphabet !!) <$> randomRIO (0, 63))
+genSessionId :: MonadIO m => m BC.ByteString
+genSessionId = liftIO $ BC.pack <$> replicateM 8 ((alphabet !!) <$> randomRIO (0, 63))
   where
     alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_~" :: String
 
@@ -2642,7 +2643,7 @@ servePage (method, uri, headers :: NWS.Headers) = do
           -- el mismo httpnode, permitiendo que addNodes mergee conexiones.
           stateHdr <- case lookup "Cookie" headers of
             Just cs | "state=" `BC.isInfixOf` cs -> return mempty
-            _ -> do sid <- liftIO $ BC.pack <$> replicateM 5 (randomRIO ('a', 'z'))
+            _ -> do sid <- genSessionId
                     return $ BS.pack $ "Set-Cookie: state=" <> BC.unpack sid <> "\r\n"
           sendRawRecover conn $
               "HTTP/1.0 200 OK\r\nContent-Type: " <> BL.fromStrict mime <> "\r\nConnection: close\r\nContent-Length: "

@@ -27,6 +27,10 @@ import Transient.Move.Internals
 import Transient.Move.Defs
 #ifndef BROWSER
 import Transient.Move.Web
+import Data.TCache hiding (onNothing)
+import qualified Data.ByteString.Char8 as BC
+import Control.Concurrent.MVar
+import Data.Maybe
 #endif
 import Control.Applicative
 import Control.Monad
@@ -254,9 +258,17 @@ initWebApp node app=  do
 
     do
 
+#ifndef BROWSER
+        -- `replay` is after the closure 0, where it sends the log, and it is not a step of the program
+        (listen mynode >> empty) <|>  firstEndpoint <|> replayOption <|> return()
+#else
         (listen mynode >> empty) <|>  firstEndpoint <|> return()
+#endif
         
         abduce  -- to allow onFinish and onWaitthreads to fire
+#ifndef BROWSER
+        onException storeFailure
+#endif
 
         unCloud $ wormhole serverNode $ do 
 #ifndef BROWSER
@@ -265,6 +277,64 @@ initWebApp node app=  do
             local empty  <|>
 #endif
               app
+
+#ifndef BROWSER
+-- | The name of the closure that this process is replaying, to tell whether the program is still the one that failed
+{-# NOINLINE replaying #-}
+replaying :: IORef (Maybe String)
+replaying = unsafePerformIO $ newIORef Nothing
+
+-- | For an exception that no handler of the program has stopped: store the path where it happened as a closure and print
+-- the command that runs it again. The path is the one of the state that the handler gets: the one of the last 'logged'
+-- step, which throws its exceptions with 'throwt' (see 'throwtOnException').
+storeFailure :: SomeException -> TransIO ()
+storeFailure e = unless (isJust (fromException e :: Maybe AsyncException)) $ do
+  Log{partLog= path, hashClosure= hash} <- getLog
+  PrevClos prev msession _ _ _ <- getData `onNothing` error "storeFailure: no PrevClos"
+  -- the name is not the one of the endpoint of the same hash, which may be alive and would be overwritten
+  let name = "x" ++ show hash
+  expected <- liftIO $ atomicModifyIORef' replaying $ \r -> (Nothing, r)
+  case expected of
+    Just n -> liftIO $ lockOut $ putStrLn $
+      if n == name then "replay: reproduced"
+                   else "replay: the program has changed its steps (" ++ name ++ ", the original was " ++ n ++ ")"
+    Nothing -> unless (prev == dbClos0 && nullLog path) $ do
+      let session = fromMaybe (fst $ getSessClosure prev) msession
+          key = kLocalClos session (ClosureId $ BC.pack name)
+      liftIO $ do
+        mv <- newMVar ()
+        atomically $ do
+          let ref = getDBRef key :: DBRef LocalClosure
+          old <- readDBRef ref
+          when (isNothing old) $ do
+            writeDBRef ref $ LocalClosure (ClosureId $ BC.pack name) session prev (Fragment path) mv Nothing Nothing Nothing Nothing 1 0
+            addJobRef 1 ref     -- stores it and the path to it
+        syncCache
+      node <- getMyNode
+      liftIO $ do
+        exe <- getExecutablePath
+        lockOut $ putStrLn $ "replay: mkdir -p /tmp/replay && cp -r .tcachedata /tmp/replay/ && cd /tmp/replay && "
+          ++ exe ++ " -p start/" ++ nodeHost node ++ "/" ++ show (nodePort node + 1) ++ "/replay/" ++ escape key
+  where
+  -- the command line splits its arguments at ':', and a session that comes from a node has them
+  escape = concatMap $ \c -> if c == ':' then "%3A" else [c]
+
+-- | Run again the path of an exception, when the console gets @replay <closure>@ (see 'storeFailure')
+replayOption :: TransIO a
+replayOption = do
+  option "replay" "run again the path of an uncaught exception"
+  key <- input (const True) "closure? "
+  let (session, clos@(ClosureId name)) = getSessClosure (getDBRef $ unescape key)
+  liftIO $ writeIORef replaying $ Just $ BC.unpack name
+  (logs, closure0) <- getClosureLog session clos
+  states <- gets mfData
+  noTrans $ sendToClosure logs session closureId0 states False closure0 False
+  empty
+  where
+  unescape ('%':'3':'A':rest) = ':' : unescape rest
+  unescape (c:rest)           = c : unescape rest
+  unescape []                 = []
+#endif
 
 -- | Reset the published-endpoint map at the start of each request so stale entries don't accumulate.
 initPublishMinput =  onAll $ newRState (M.empty :: M.Map String [InputData])

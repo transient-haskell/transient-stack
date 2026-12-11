@@ -571,7 +571,8 @@ logged' compact mx =  sandboxDataCond handle $ do
 
           -- nested logged statements within mx are not applicative terms
           r <- sandboxApp (do modify (\s -> s{isApplicative= False})
-                              if not $ BS.null rest then recoverIt else  mx)
+                              -- a failure from here on is thrown with the log of this point, so it can be replayed
+                              if not $ BS.null rest then recoverIt else  throwtOnException >> mx)
                <|> addWait initialLog app
 
           rest <- giveParseString
@@ -649,7 +650,7 @@ logged' compact mx =  sandboxDataCond handle $ do
         case  (BS.unpack h,t) of
           ("e/",r) -> do
             setParseString r
-            mx
+            throwtOnException >> mx
 
           ("w/",r) -> do
             setParseString r
