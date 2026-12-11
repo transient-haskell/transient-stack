@@ -1493,7 +1493,7 @@ mconnect1 (node@(Node host port _ services)) = do
               error $ show (headers, body) --  decode the body and print
           when (isTLSIncluded && needTLS) $ do
             Just (Node2Node {socket = sock}) <- liftIO $ readIORef $ connData conn
-            maybeClientTLSHandshake h sock mempty
+            maybeClientTLSHandshake host sock mempty
 
       -- tr "after connectsocktls"
       conn <- getSData <|> error "mconnect: no connection data"
