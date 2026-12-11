@@ -188,6 +188,41 @@ tlsHooks =
           sendRaw conn $ BS.pack $ "HTTP/1.0 525 SSL Handshake Failed\r\nContent-Length: 0\nConnection: close\r\n\r\n"
 
 (isTLSIncluded, sendTLSData, recvTLSData, maybeTLSServerHandshake, maybeClientTLSHandshake, tlsClose) = unsafePerformIO $ readIORef tlsHooks
+
+-- | Set by @initTLSMutual@: a node that calls must show a certificate that names it
+{-# NOINLINE mutualTLS #-}
+mutualTLS :: IORef Bool
+mutualTLS = unsafePerformIO $ newIORef False
+
+-- | Whether the node at the other end of the connection can say that it is @host@. Without mutual TLS it is believed
+peerMayBe :: Connection -> String -> IO Bool
+peerMayBe conn host = do
+  mutual <- readIORef mutualTLS
+  if not mutual
+    then return True
+    else do
+      cdata <- readIORef $ connData conn
+      case cdata of
+        Just Self -> return True
+        _ -> readIORef (peerNames conn) >>= maybe (return False) ($ host)
+
+-- | The host of the node at the other end of the current connection, as its certificate proves it. With mutual TLS only:
+-- it gives no result without it, or if the connection is not with a node. It is what a program uses to decide what
+-- each node can ask for:
+--
+-- > host <- local getPeer
+-- > guard $ host == "admin.example.com"
+getPeer :: TransIO String
+getPeer = do
+  conn <- getSData
+  node <- liftIO (readIORef $ remoteNode conn) >>= maybe empty return
+  names <- liftIO (readIORef $ peerNames conn) >>= maybe empty return
+  proved <- liftIO $ names $ nodeHost node
+  guard proved
+  return $ nodeHost node
+
+-- | Whether the connection being opened is with an external HTTPS service instead of a node: mutual TLS is only for nodes
+newtype WebService = WebService Bool
 #endif
 
 -- | Means that this computation will be executed in the current node. the result will be logged
@@ -1299,6 +1334,7 @@ mconnect1 (node@(Node host port _ services)) = do
      -}
 
   let types = mapMaybe (lookupService "type") services -- need to look in all services
+  setData $ WebService $ "HTTPS" `elem` types
   needTLS <-
     if "HTTP" `elem` types
       then return False
@@ -1728,6 +1764,7 @@ defConnection = do
     z <- newIORef M.empty
     noconn <- newIORef Nothing
     np <- newIORef noParseContext
+    peer <- newIORef Nothing
     -- whls <- newIORef []
     return $
       Connection
@@ -1741,6 +1778,7 @@ defConnection = do
         False
         False
         z
+        peer
 
 #ifndef BROWSER
 
@@ -1866,9 +1904,10 @@ listenNew port conn' = do
   chs <- liftIO $ newIORef M.empty
 
   noNode <- liftIO $ newIORef Nothing
+  noPeer <- liftIO $ newIORef Nothing
   id1 <- genPersistId
   tr ("idConn-->", id1)
-  let conn = conn' {idConn = fromIntegral id1, closChildren = chs, remoteNode = noNode {-,localClosures=cls-}}
+  let conn = conn' {idConn = fromIntegral id1, closChildren = chs, remoteNode = noNode, peerNames = noPeer {-,localClosures=cls-}}
 
   input <- liftIO $ SBSL.getContents sock
   -- tr "INPUT"
@@ -1914,7 +1953,10 @@ listenNew port conn' = do
 
       myCookie <- liftIO $ readIORef rcookie
       tr (myCookie,hisCookie)
-      if BS.toStrict myCookie /= hisCookie
+      named <- liftIO $ peerMayBe conn host
+      liftIO $ unless named $ hPutStrLn stderr $
+        "connection refused: " ++ host ++ ":" ++ show port ++ " showed no certificate for that host"
+      if BS.toStrict myCookie /= hisCookie || not named
         then do
           sendRaw conn "NOK"
           mclose conn
@@ -2920,6 +2962,8 @@ connect' remotenode = loggedc $ do
           <|> error ("connect': need to be connected to a node: use wormhole/connect/listen")
 
       callingNode <- fixNode $ Prelude.head nodes
+      named <- liftIO $ peerMayBe conn $ nodeHost callingNode
+      guard named
       liftIO $ writeIORef rnode $ Just callingNode
       liftIO $ modifyMVar_ (fromJust $ connection callingNode) $ const $ return [conn]
 

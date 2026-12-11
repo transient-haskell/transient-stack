@@ -210,7 +210,9 @@ data Connection = Connection
     isBlocked :: Blocked,           -- ^ serialises concurrent senders
     calling :: Bool,
     synchronous :: Bool,
-    closChildren :: IORef (M.Map Int TranShip)  -- ^ per-closure child states for 'single'\/'unique'
+    closChildren :: IORef (M.Map Int TranShip),  -- ^ per-closure child states for 'single'\/'unique'
+    -- | With mutual TLS: whether the certificate shown by the other end names a host. 'Nothing' if it showed none
+    peerNames :: IORef (Maybe (String -> IO Bool))
   }
   deriving (Typeable)
 
