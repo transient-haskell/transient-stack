@@ -1024,7 +1024,14 @@ webSend con bs = localExceptions $ do
 msend :: Connection -> BL.ByteString -> TransIO ()
 #ifndef BROWSER
 
-msend con bs = do
+msend = msendTry True
+
+-- | Send over the connection. If the write fails (the other end is gone), the connection is closed and, when @retry@, it is
+-- opened again ('mconnect': a few attempts) and the send is repeated once. Only if that fails too, it is a 'ConnectionError'
+-- with the node, which is what 'Transient.Move.Job.job' needs to keep the send for when the node recovers (see 'Ping'): the job
+-- takes the first 'ConnectionError' as the failure of the node, so it must not be thrown before trying to recover.
+msendTry :: Bool -> Connection -> BL.ByteString -> TransIO ()
+msendTry retry con bs = do
   c <- liftIO $ readIORef $ connData con
   con' <- case c of
     Nothing -> do
@@ -1053,15 +1060,25 @@ msend con bs = do
             TOD time _ <- getClockTime
             return $ Just time
 
-      Just (Node2Node _ sock _) -> liftIO $ do
-        modifyMVar_ blocked $
-          const $ do
+      Just (Node2Node _ sock _) -> do
+        r <- liftIO $ modifyMVar blocked $ \old -> do
             let l = toLazyByteString $ int64Dec $ BS.length bs
-            -- SBSL.send sock $ toLazyByteString $ int64Dec $ BS.length bs
             tr ("NODE2NODE SEND")
-            SBSL.sendAll sock  $ l <> bs
-            TOD time _ <- getClockTime
-            return $ Just time
+            w <- (Right <$> SBSL.sendAll sock (l <> bs)) `catch` \(e :: IOException) -> return (Left e)
+            case w of
+              Left (e :: IOException) -> do
+                writeIORef (connData con') Nothing
+                NS.close sock `catch` \(_ :: IOException) -> return ()
+                return (old, Just e)
+              Right () -> do
+                TOD time _ <- getClockTime
+                return (Just time, Nothing)
+        case r of
+          Nothing -> return ()
+          Just _ | retry -> msendTry False con' bs
+          Just e -> do
+            mnode <- liftIO $ readIORef $ remoteNode con'
+            liftIO $ throwIO $ ConnectionError (show e) $ fromMaybe (error "msend: connection without node") mnode
 
       -- Just (HTTP2Node {})  -> webSend con bs
       -- Just (HTTPS2Node {}) -> webSend con bs
@@ -1421,14 +1438,18 @@ mconnect1 (node@(Node host port _ services)) = do
       c@Connection {myNode = my, connData = rcdata} <- getSData <|> defConnection
       -- tr "BEFORE HANDSHAKE"
 
-      sock <- liftIO $ connectTo' size host $ show port
+      -- every path that connects (plain, websockets) fails with a 'ConnectionError' with the node: this is what lets
+      -- 'Transient.Move.Job.job' link the failed send to the node and relaunch it when the node recovers
+      sock <- liftIO $ connectTo' size host (show port) `catch` \(e :: IOException) -> throwIO $ ConnectionError (show e) node
       let cdata = Node2Node undefined sock (error "addr: outgoing connection")
       cdata' <- liftIO $ readIORef rcdata
 
-      --input <-  liftIO $ SBSL.getContents sock
-      -- let pcontext= ParseContext (do mclose c; return SDone) input (unsafePerformIO $ newIORef False)
-
-      pcontext <- makeParseContextFromStream $ SBSL.recv sock 4096
+      -- the stream ends when the other end closes the connection, as the one of an incoming connection does (see
+      -- 'listenNew'). 'makeParseContextFromStream' can not be used with 'recv': at the end 'recv' returns empty at once, and
+      -- it would ask again for ever (a busy loop of the reader)
+      input <- liftIO $ SBSL.getContents sock
+      done <- liftIO $ newIORef False
+      let pcontext = ParseContext (return SDone) input done
 
       conn' <-
         if isNothing cdata' -- lost connection, reconnect
@@ -1663,6 +1684,9 @@ mconnect node' = exclusiveCon $ do
           watchConnection conn node
 #endif
         _ -> watchConnection conn node
+      -- the connection is established: the node is alive. The jobs of this node waiting for it (a send that failed while
+      -- the link was down) can be launched. A local mailbox write: no network traffic ('commJobs' consumes it)
+      putMailbox (Ping node)
       -- tr "before mconnect2 return"
       return conn
 #ifndef BROWSER   
@@ -1707,13 +1731,21 @@ mconnect node' = exclusiveCon $ do
 #ifndef BROWSER
 
 
+-- | Number of times that a connection is tried before giving up (see 'connectTo'')
+connectAttempts :: Int
+connectAttempts = 3
+
 -- | Open a TCP socket to @host@:@port@ with the given receive buffer size.
 connectTo' :: Int -> NS.HostName -> NS.ServiceName -> IO NS.Socket
 connectTo' bufSize host port = do
   -- tr ("HOSTPORT", host, port)
   addrs <- resolve
-  tryAll addrs
+  attempt connectAttempts addrs
   where
+    -- a few attempts, with a pause, and then the exception: the caller makes a 'ConnectionError' of it. Not for ever.
+    attempt :: Int -> [NS.AddrInfo] -> IO NS.Socket
+    attempt n addrs = tryAll addrs `catch` \(e :: IOException) ->
+      if n > 1 then do threadDelay 200000; attempt (n - 1) addrs else throwIO e
     resolve = do
       let hints = NS.defaultHints {NS.addrSocketType = NS.Stream}
       NS.getAddrInfo (Just hints) (Just host) (Just port)
@@ -1968,6 +2000,9 @@ listenNew port conn' = do
           -- only a node that knows the cookie is added to the nodes
           tr ("ADDED NODE", remNode)
           addNodes [remNode]
+          -- the node that connects is alive: launch the jobs of this node waiting for it. A local mailbox write, not a
+          -- remote announcement (announcing on every incoming connection would ping-pong forever)
+          putMailbox (Ping remNode)
           tr ("listenNew REMOTE NODE", unsafePerformIO $ readIORef $ remoteNode conn, idConn conn )
 
           -- when the other node closes the connection (it fell), the reader finishes: the connection is marked as
@@ -1984,7 +2019,12 @@ listenNew port conn' = do
       -- the original thread reads the following requests of the connection, each one in its own thread. When it has
       -- ended (the client closed its side) and no request is left, the connection is closed: no request will use it
       onFinish' False $ const $ getSData >>= mclose
-      httpHeaders@(HTTPHeaders (first@(method,uri, vers)) headers) <- cutBody firstLine headers  <|>   (parMany  cutHTTPRequest)
+      -- a WebSocket upgrade is the last HTTP request of the connection: from then on the socket is read by the WebSocket
+      -- reader only. Reading further requests here would take some of its frames, which would be lost without any error
+      httpHeaders@(HTTPHeaders (first@(method,uri, vers)) headers) <-
+        if isWebSocketsReq headers
+          then cutBody firstLine headers
+          else cutBody firstLine headers <|> parMany cutHTTPRequest
       tr ("NEW REQUEST",httpHeaders)
       setState httpHeaders
       
@@ -2412,7 +2452,9 @@ listenResponses = do
   --          liftIO $ modifyMVar_ localClosures $ const $ return M.empty
   --          empty
 
-  mread conn
+  -- when the other node closes the connection (it fell), the reader finishes: the connection is marked as closed, so
+  -- that the next 'msend' reconnects (see 'listen')
+  mread conn <|> (mclose conn >> empty)
 
 
 -- | if there is a remote job  identified by th string identifier, it stop that job, and set the

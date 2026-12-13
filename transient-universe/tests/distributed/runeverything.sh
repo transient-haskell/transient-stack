@@ -15,10 +15,12 @@ cd $ROOT
 cabal build --offline lib:transient lib:transient-universe || exit 255
 for t in AppWait:appwait SeqFail:seqfail AppRestart:apprestart AppThree:appthree AppMore:appmore \
          MultiUser:multiuser CollectTest:collecttest RunAtRestart:runatrestart AppMinput:appminput \
-         ParseSerial:parseserial AppJob:ajob ConnectNodes:connectnodes; do
+         ParseSerial:parseserial AppJob:ajob ConnectNodes:connectnodes \
+         Federated:federated StreamCut:streamcut; do
   src=${t%%:*}; bin=${t##*:}
   rm -f $S/$bin
-  cabal exec --offline -- ghc -package transient -package transient-universe -threaded -w -O0 \
+  cabal exec --offline -- ghc -package transient -package transient-universe -package bytestring -package directory \
+      -package unix -threaded -w -O0 \
       -outputdir $S/build-$bin -o $S/$bin transient-universe/tests/$src.hs > /dev/null 2>&1
   [ -x $S/$bin ] || { echo "NOT BUILT  $bin"; FAILS=$((FAILS + 1)); }
 done

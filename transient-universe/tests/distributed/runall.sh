@@ -82,5 +82,11 @@ expect "federated: two peers, three workers announced at runtime, every peer get
 
 expect "connect': a node that connects with add/.../y and the nodes of the other end get to know each other" 'n0: \[11100,11101,11102\];;n1: \[11100,11101,11102\];;n2: \[11100,11101,11102\];;errors: $' ./runconnect.sh conn connectnodes 11100
 
+# --- the link between two nodes fails in the middle of a stream (both alive), and a node dies in the middle of a stream
+if [ -w /etc/hosts ]; then      # runcut.sh writes /etc/hosts
+  expect "streamcut: the link fails and recovers, every result arrives"  'missing:  none  pending jobs: 0  cut: [1-9]'  ./runcut.sh cut streamcut 11200
+fi
+expect "streamcut: the calling node dies, the called one stays idle"     'called node idle: yes  connection errors: 1'    ./rundead.sh dead streamcut 11210
+
 echo "$((n - FAILS)) of $n scenarios passed"
 exit $FAILS

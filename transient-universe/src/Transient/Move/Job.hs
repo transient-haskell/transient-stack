@@ -124,10 +124,21 @@ jobWith scoped mname  =  local  $ sandboxData (ofType:: PrevClos) $ do
 
   setData  this
   onException $ \(e :: SomeException) -> do
-     -- distinguish connection errors to reschedule jobs when nodes recover   
+    -- Only a job that still exists is updated. A job is deleted when its send succeeds, and an error of an earlier attempt
+    -- of that send can be reported after it (the first send fails some seconds late, when the job, launched again, has
+    -- already sent). Writing the record again would leave a pending job for a closure that has been released: launching it
+    -- fails with \"NO EVAR IN CLOSURE\"
+    let update failed = liftIO $ atomically $ do
+          let ref = getDBRef $ keyResource this
+          open <- isJust <$> readDBRef ref
+          when open $ writeDBRef ref failed
+    -- distinguish connection errors to reschedule jobs when nodes recover
     case fromException e of
-      Just (ConnectionError _ node) -> liftIO $ atomically $ writeDBRef (getDBRef $ keyResource this)  this{jobNode=node, jobError= Just $ show e}
-      Nothing ->                       liftIO $ atomically $ writeDBRef (getDBRef $ keyResource this)  this{jobError= Just $ show e}
+      Just (ConnectionError _ node) -> update this{jobNode=node, jobError= Just $ show e}
+      -- a thread of the job that is cancelled (e.g. the internal timeout of a connection attempt) is not a failure of
+      -- the job: it must not undo the node that a 'ConnectionError' of another thread recorded
+      Nothing | fromException e == Just ThreadKilled -> return ()
+      Nothing ->                       update this{jobError= Just $ show e}
   return()
 
 -- | Remove a job from TCache and clear it from the current state.
