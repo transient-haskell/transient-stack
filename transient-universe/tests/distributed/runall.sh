@@ -88,5 +88,7 @@ if [ -w /etc/hosts ]; then      # runcut.sh writes /etc/hosts
 fi
 expect "streamcut: the calling node dies, the called one stays idle"     'called node idle: yes  connection errors: 1'    ./rundead.sh dead streamcut 11210
 
+expect "claimjobs: several pings launch each job only once"               'claimed: 1 0'                              ./claimjobs
+
 echo "$((n - FAILS)) of $n scenarios passed"
 exit $FAILS

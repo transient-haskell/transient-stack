@@ -12,7 +12,7 @@
 -- Author: Alabado sea Dios que inspira todo lo bueno que hago. Porque Él es el que obra en mi
 --
 {-# LANGUAGE ScopedTypeVariables #-}
-module Transient.Move.Job(job, jobTask, config, runJobs,collectc,getMicroSeconds, Ping(..)) where
+module Transient.Move.Job(job, jobTask, config, runJobs,collectc,getMicroSeconds, Ping(..), claimJobs) where
 import Transient.Internals
 import Transient.Move.Internals
 import Transient.Move.Defs
@@ -153,6 +153,19 @@ jobRemove job= do
 newtype AllJobsExecutedFor= AllJobsExecutedFor Node
 
 
+-- | The jobs that wait for @node@, to be launched now: in the same transaction they are marked as of @owner@, the node
+-- that launches them. Several 'Ping's of a node can arrive at once (it connects, this node connects to it, it announces
+-- itself) and each job has to be launched only once. A job whose send fails again waits for that node again (see the
+-- exception handler of 'job').
+claimJobs :: Node -> Node -> STM [Job]
+claimJobs node owner = do
+  refs <- jobNode .==. node :: STM [DBRef Job]
+  forM refs $ \ref -> do
+    j <- readDBRef ref >>= maybe (error $ "claimJobs: job not found " ++ show ref) return
+    let claimed = j{jobNode= owner}
+    writeDBRef ref claimed
+    return claimed
+
 -- | Resume all pending 'job's on startup: replays each saved closure so the
 -- computation continues from where it was interrupted.  Also listens for 'Ping'
 -- messages from other nodes to resume jobs that were running there.
@@ -203,9 +216,9 @@ runJobs= forkCloud $ do
        
   launchJobsForNode :: Node -> TransIO ()
   launchJobsForNode node= do
-    dbrjobs <- liftIO $ atomically $  jobNode .==. node :: TransIO [DBRef Job]
-    j <- for $ reverse dbrjobs
-    job@(Job dbr _ _ _) <- (liftIO $  atomically $ readDBRef j) `onNothing` error ("runJobs(commJobs): job not found " ++ show j)
+    mynode <- getMyNode
+    claimed <- liftIO $ atomically $ claimJobs node mynode
+    job@(Job dbr _ _ _) <- for $ reverse claimed
 
     let (s,clos) = getSessClosure dbr ::  (SessionId, ClosureId)
 
