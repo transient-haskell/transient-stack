@@ -16,9 +16,10 @@
 --   injob     a job inside the first term of the applicative (the job is executed)
 -- The result must arrive once at the caller: "RESULT <value>".
 --
--- A job is finished when the call to another node has been sent without error (the later job is in that node, see
--- 'finishJob' in Transient.Move.Internals). So the remote bodies that must survive a fall have a job (@body@), and a
--- remote body without a job (@plain@) is executed at most once when its caller falls.
+-- A job is finished when the other node answers the call (the later job is in that node, see 'confirmJob' in
+-- Transient.Move.Defs). So the remote bodies that must survive a fall have a job (@body@), and a remote body without a
+-- job (@plain@) is executed again when its caller falls and sends the call again (at least once). With @idempotent@
+-- before the job of the caller (case @both@) the called node drops the repeated call.
 --
 --   ajob -p start/127.0.0.1/<port>/saveonexit                       (a node that is killed)
 --   ajob -p start/127.0.0.1/<port>/jobs/exec                        (restart)

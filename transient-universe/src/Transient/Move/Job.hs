@@ -82,6 +82,9 @@ job= job' Nothing
 --    once": if what is lost is the answer, it is executed again. With a connection that is not between nodes (a browser,
 --    HTTP) there is no answer to wait for and the job is closed when the call is sent.
 --
+-- To avoid the repetition, 'Transient.Move.Internals.idempotent' before the job: the called node drops the call that is
+-- sent again if it already has it (running, or under a job of its own that will resume it).
+--
 -- The second rule closes the job when the first call of a computation is answered, even if the computation has more calls
 -- still to be sent, as in @job; t1 <*> t2@: the job is closed by the answer to @t1@. The execution of @t2@ is not the
 -- responsibility of the job, but of the computation that has to be protected as a whole. For that, 'jobTask'.
