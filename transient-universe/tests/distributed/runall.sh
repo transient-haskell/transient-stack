@@ -90,5 +90,8 @@ expect "streamcut: the calling node dies, the called one stays idle"     'called
 
 expect "claimjobs: several pings launch each job only once"               'claimed: 1 0'                              ./claimjobs
 
+expect "lostsend: the request of a call is lost, the job sends it again"   'called=1 got=1 jobs=0'                     ./runlost.sh lostreq lostsend 11220 request
+expect "lostsend: the response is lost, the call is executed again"       'called=2 got=1 jobs=0'                     ./runlost.sh lostresp lostsend 11230 response
+
 echo "$((n - FAILS)) of $n scenarios passed"
 exit $FAILS

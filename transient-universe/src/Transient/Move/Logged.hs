@@ -722,7 +722,13 @@ processMessage :: SessionId -> ClosureId -> SessionId -> ClosureId -> Either Clo
 processMessage s1@(SessionId ss1) closl s2 closr mlog deleteClosure = do
   conn <- getData `onNothing` error "Listen: myNode not set, use initNode"
   tr ("processMessage REMOTE NODE", unsafePerformIO $ readIORef $ remoteNode conn, idConn conn)
-  
+
+  -- a call of an idempotent session (see 'Transient.Move.Internals.idempotent') that starts here: if the closure with the
+  -- name of its origin exists, the call has already arrived, and it is being executed or it will be resumed
+  repeated <- if closl == closureId0 && isIdempotent s2
+    then liftIO $ isJust <$> atomically (readDBRef (getDBRef (kLocalClos s2 closr) :: DBRef LocalClosure))
+    else return False
+
   case BSS.head ss1 of
       '#' -> do  -- is a jump
         let (sx,sx')= BSS.span(/= '-') ss1
@@ -749,7 +755,10 @@ processMessage s1@(SessionId ss1) closl s2 closr mlog deleteClosure = do
           mcont <- liftIO $ atomically $ readDBRef (getDBRef (kLocalClos s1 closl) :: DBRef LocalClosure)
           forM_ (mcont >>= localCont) $ liftIO . killChildren
           return Nothing
+        | repeated -> return Nothing
         | otherwise -> do
+          -- the other node answers: the job that sent from this closure is done
+          liftIO $ atomically $ confirmJob (getDBRef (kLocalClos s1 closl) :: DBRef LocalClosure)
 
           mcont <- liftIO $ atomically $
               readDBRef (getDBRef (kLocalClos s1 closl) :: DBRef LocalClosure)
@@ -838,7 +847,8 @@ sendToClosure logs s2 closr map deleteClosure clos@LocalClosure{localEvar = mev}
 
 -- | Retrieve the accumulated log and the live closure for (@idSession@, @clos@).
 -- Walks the prevClos chain until a closure with a live continuation is found,
--- prepending each closure's stored fragment to the log.
+-- prepending each closure's stored fragment to the log. Live means with a subscription: a closure that has released it
+-- (the endpoint of a job whose call has been sent) keeps its continuation but can not receive the log.
 -- Blocks on the closure's 'MVar' to serialise concurrent recoveries.
 getClosureLog :: MonadIO m => SessionId -> ClosureId -> m ([FragmentType], LocalClosure)
 getClosureLog (SessionId "0") (ClosureId "0") = do
@@ -850,7 +860,7 @@ getClosureLog idSession clos = do
   closReg <- liftIO $ atomically (readDBRef dbref)  `onNothing` error ("closure not found in DB:" <> show (idSession, clos))
 -- liftIO $ takeMVar (localMvar closReg) -- avoid being recovered by different threads
 -- closReg <- liftIO $ atomically $ readDBRef dbref  `onNothing` error ("closure not found in DB:" <> show (idSession, clos))
-  case localCont closReg of
+  case localEvar closReg >> localCont closReg of
     Nothing -> do
       prev <- liftIO $ atomically $ readDBRef (prevClos closReg) `onNothing` error "prevClos not found"
       (prevLog, clos) <- getClosureLog (localSession prev) (localClos prev)

@@ -565,6 +565,31 @@ genSessionId = liftIO $ BC.pack <$> replicateM 8 ((alphabet !!) <$> randomRIO (0
   where
     alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_~" :: String
 
+-- | Make the calls that follow idempotent: a call that is sent again (because its caller was restarted, see
+-- 'Transient.Move.Job.job') is not executed again in the called node if it already has it.
+--
+-- > idempotent
+-- > job
+-- > r <- runAt node1 task
+--
+-- It goes before the 'Transient.Move.Job.job': what follows a job is executed again from the job when it is launched, and
+-- it would make a new session. Before it, the session is part of what the job stores, and the call is sent again with
+-- the same one. The session is a new one made of the current one and a random suffix (it is logged). The call carries the closure of origin, whose name has the session, so it is different for each
+-- call even if the data are the same. The called node discards a call whose closure of origin already exists in it: it is
+-- executing it, or it will resume it from its storage. If it did not store anything, the call is executed again.
+--
+-- Without it the session is the same in all the calls and repeated calls are not distinguished: it is what is wanted
+-- when only the last data matters (a temperature every minute).
+idempotent :: Cloud ()
+idempotent = do
+  suffix <- local genSessionId
+  onAll $ do
+    my <- getMyNode
+    callerSession my
+    SessionId s <- getSession
+    let new = SessionId $ BC.takeWhile (/= idempotentMark) s <> BC.cons idempotentMark suffix
+    void $ modifyState' (\pc -> pc {pnewSession = Just new}) (noExState "idempotent")
+
 setSession :: BC.ByteString -> TransIO ()
 setSession s= do
     -- s <- logged $ return s'
@@ -713,9 +738,10 @@ teleport =  do
 
             -- onFinish $ const $ tr "TELEPORT ONFINISH"
             let msg=  SMore $ ClosureData closRemote sessRemote clos idSession tosend
+            awaited <- awaitAnswer conn prevClosDBRef
             msend conn $ toLazyByteString $ serialize msg
-            -- the computation goes on in the other node, with its own jobs: the job of this one is finished
-            finishJob
+            -- the computation goes on in the other node, with its own jobs
+            if awaited then releaseSentJob else finishJob
             -- setConcurrentClosure idConn 
 
             -- subsequent paquets sent to this remote closure will address this closure directly since it has been created
@@ -731,9 +757,13 @@ teleport =  do
 
 
 -- | A job is finished when a later job is executed ('Transient.Move.Job.job'). When the later job is in another node,
--- the job is finished when the call to that node has been sent without error: if this node is restarted, the
--- call is not repeated. If sending fails, the handler of 'Transient.Move.Job.job' writes the job again, to be retried
--- when the node recovers; so in an applicative the failure of any of its terms keeps the job.
+-- the job is finished when that node answers the call ('confirmJob'): writing it in the socket is not delivering it.
+-- Until then the job is marked as sent to that node ('awaitAnswer'); if the link fails, it is launched again
+-- ('connectionLost'). If sending fails, the handler of 'Transient.Move.Job.job' writes the job again, to be retried when
+-- the node recovers.
+--
+-- With a connection that is not between nodes (a browser, HTTP) no answer is expected: the job is finished when the call
+-- has been sent without error ('finishJob').
 --
 -- The jobs of a 'Transient.Move.Job.jobTask' are not finished by a sending: they are finished when the task is completed.
 finishJob :: TransIO ()
@@ -743,6 +773,58 @@ finishJob = do
     liftIO $ atomically $ delJob j
     releaseJobEndpoint j
     delState j
+
+-- | Mark the job of this computation as sent to the node of the connection from the closure @from@, before sending: the
+-- answer can arrive at any moment after. False if the job is not one that waits for an answer.
+awaitAnswer :: Connection -> DBRef LocalClosure -> TransIO Bool
+awaitAnswer conn from = do
+  mjob <- getData :: TransIO (Maybe Job)
+  cdata <- liftIO $ readIORef $ connData conn
+  mnode <- liftIO $ readIORef $ remoteNode conn
+  let betweenNodes = case cdata of
+        Nothing                -> True    -- closed: 'msend' opens it again
+        Just (Node2Node _ _ _) -> True
+#ifndef BROWSER
+        Just (TLSNode2Node _)  -> True
+#endif
+        _                      -> False
+  case (mjob, mnode) of
+    (Just j, Just node) | betweenNodes && not (jobScoped j) -> do
+      liftIO $ atomically $ do
+        let ref = getDBRef $ keyResource j
+        open <- readDBRef ref
+        forM_ open $ \cur -> writeDBRef ref cur{jobNode= node, jobSent= Just from}
+      return True
+    _ -> return False
+
+-- | The call of a job has been sent: its endpoint is released, but the job stays until the answer arrives
+releaseSentJob :: TransIO ()
+releaseSentJob = do
+  mjob <- getData :: TransIO (Maybe Job)
+  forM_ mjob $ \j -> do
+    releaseJobEndpoint j
+    delState j
+
+#ifndef BROWSER
+-- | The reader of a connection has ended. The connection is marked as closed and the calls sent to that node that have
+-- not been answered may be lost: their jobs are left to be launched again. Nothing else may be writing to that node, so
+-- the connection is tried here: when it is established, the 'Ping' launches them. If it is not, they wait for the 'Ping'
+-- of that node.
+connectionLost :: Connection -> TransIO ()
+connectionLost conn = do
+  mclose conn
+  mnode <- liftIO $ readIORef $ remoteNode conn
+  forM_ mnode $ \node -> do
+    lost <- liftIO $ atomically $ do
+      refs <- jobNode .==. node :: STM [DBRef Job]
+      sent <- forM refs $ \ref -> do
+        mj <- readDBRef ref
+        case mj of
+          Just j | isJust (jobSent j) -> writeDBRef ref j{jobSent= Nothing} >> return True
+          _                           -> return False
+      return $ or sent
+    when lost $ (mconnect node >> return ()) `catcht` \(_ :: SomeException) -> empty
+#endif
 
 -- | The endpoint of a job keeps a listener (see 'Transient.Move.Job.job') that is not needed once the job is finished. While
 -- it is there, the thread of the job is never inactive, so the finish of the call that started it (see 'notifyCallingNode')
@@ -1685,8 +1767,11 @@ mconnect node' = exclusiveCon $ do
 #endif
         _ -> watchConnection conn node
       -- the connection is established: the node is alive. The jobs of this node waiting for it (a send that failed while
-      -- the link was down) can be launched. A local mailbox write: no network traffic ('commJobs' consumes it)
-      putMailbox (Ping node)
+      -- the link was down) can be launched. A local mailbox write: no network traffic ('commJobs' consumes it). Not for
+      -- the connection of the node with itself: it would launch again jobs that are running
+      case cd of
+        Just Self -> return ()
+        _         -> putMailbox (Ping node)
       -- tr "before mconnect2 return"
       return conn
 #ifndef BROWSER   
@@ -1859,6 +1944,8 @@ listen node@(Node _ port _ _) =  do
   --   empty
 
   liftIO $ modifyMVar_ (fromJust $ connection node') $ const $ return [conn]
+  -- the jobs are looked for by the node they wait for and by the closure that sent their call
+  liftIO $ index jobNode >> index jobSent
 
   addNodes [node']
   setRState (JobGroup M.empty) --used by resetRemote
@@ -2008,7 +2095,7 @@ listenNew port conn' = do
           -- when the other node closes the connection (it fell), the reader finishes: the connection is marked as
           -- closed, so that the next 'msend' reconnects instead of writing to a dead socket, where the write succeeds
           -- and the message is lost
-          mread conn <|> (mclose conn >> empty)
+          mread conn <|> (connectionLost conn >> empty)
     _ -> do
       -- it is a HTTP request
       -- processMessage the current request in his own thread and then (<|>) any other request that arrive in the same connection
@@ -2454,7 +2541,11 @@ listenResponses = do
 
   -- when the other node closes the connection (it fell), the reader finishes: the connection is marked as closed, so
   -- that the next 'msend' reconnects (see 'listen')
+#ifndef BROWSER
+  mread conn <|> (connectionLost conn >> empty)
+#else
   mread conn <|> (mclose conn >> empty)
+#endif
 
 
 -- | if there is a remote job  identified by th string identifier, it stop that job, and set the

@@ -75,12 +75,15 @@ job= job' Nothing
 --
 --  * by the next 'job': the computation has advanced, and the previous one is not needed.
 --
---  * when a call to another node ('Transient.Move.Cloud.runAt' etc.) is sent without error: the rest of the computation is
---    in the other node, with its own jobs. If the sending fails the job stays, and it is launched again when the node
---    recovers (see 'runJobs').
+--  * when a call to another node ('Transient.Move.Cloud.runAt' etc.) is answered, with a result or with the notice that
+--    it has finished there: the rest of the computation is in the other node, with its own jobs. Sending it is not enough,
+--    since a write in a socket can succeed and the message be lost. If the sending fails, or the link fails before the
+--    answer, the job stays and it is launched again when the node recovers (see 'runJobs'). So the call is done "at least
+--    once": if what is lost is the answer, it is executed again. With a connection that is not between nodes (a browser,
+--    HTTP) there is no answer to wait for and the job is closed when the call is sent.
 --
--- The second rule closes the job when the first call of a computation is sent, even if the computation has more calls
--- still to be sent, as in @job; t1 <*> t2@: the job is closed when @t1@ is sent. The execution of @t2@ is not the
+-- The second rule closes the job when the first call of a computation is answered, even if the computation has more calls
+-- still to be sent, as in @job; t1 <*> t2@: the job is closed by the answer to @t1@. The execution of @t2@ is not the
 -- responsibility of the job, but of the computation that has to be protected as a whole. For that, 'jobTask'.
 job' :: Maybe String -> Cloud ()
 job' mname = jobWith False mname
@@ -119,7 +122,7 @@ jobWith scoped mname  =  local  $ sandboxData (ofType:: PrevClos) $ do
 
 
   myNode <- getMyNode
-  let this= Job { jobClosure = thisclos, jobNode = myNode, jobError = Nothing, jobScoped = scoped }
+  let this= Job { jobClosure = thisclos, jobNode = myNode, jobError = Nothing, jobScoped = scoped, jobSent = Nothing }
   liftIO $ atomically $ newJob this
 
   setData  this
@@ -156,22 +159,34 @@ newtype AllJobsExecutedFor= AllJobsExecutedFor Node
 -- | The jobs that wait for @node@, to be launched now: in the same transaction they are marked as of @owner@, the node
 -- that launches them. Several 'Ping's of a node can arrive at once (it connects, this node connects to it, it announces
 -- itself) and each job has to be launched only once. A job whose send fails again waits for that node again (see the
--- exception handler of 'job').
+-- exception handler of 'job'). If it fails for another reason, it stays as a job of @owner@, which launches it again
+-- when it restarts.
 claimJobs :: Node -> Node -> STM [Job]
 claimJobs node owner = do
   refs <- jobNode .==. node :: STM [DBRef Job]
-  forM refs $ \ref -> do
+  fmap catMaybes $ forM refs $ \ref -> do
     j <- readDBRef ref >>= maybe (error $ "claimJobs: job not found " ++ show ref) return
-    let claimed = j{jobNode= owner}
-    writeDBRef ref claimed
-    return claimed
+    -- a call that has been sent and not answered is not launched while the link is not lost
+    if isJust (jobSent j) then return Nothing
+    else do
+      let claimed = j{jobNode= owner}
+      writeDBRef ref claimed
+      return $ Just claimed
+
+-- | When the node starts, the answers of the calls that were sent can not arrive any more: their jobs are its own again
+recoverSentJobs :: Node -> STM ()
+recoverSentJobs owner = do
+  sent <- indexOf jobSent
+  forM_ [ref | (Just _, refs) <- sent, ref <- refs] $ \ref -> do
+    mj <- readDBRef ref
+    forM_ mj $ \j -> writeDBRef ref j{jobNode= owner, jobSent= Nothing}
 
 -- | Resume all pending 'job's on startup: replays each saved closure so the
--- computation continues from where it was interrupted.  Also listens for 'Ping'
--- messages from other nodes to resume jobs that were running there.
+-- computation continues from where it was interrupted.  Also listens for 'Ping',
+-- which says that a node is alive (it started, or a connection with it was
+-- established), to launch again the jobs whose sending to that node failed.
 runJobs :: Cloud ()
 runJobs= forkCloud $ do
-  onAll $ liftIO $ index jobNode
   local $ option "jobs" "manage jobs"
   onAll clearJobs <|> execJobs
   where
@@ -191,6 +206,7 @@ runJobs= forkCloud $ do
   
   startJobs= do
     mynode <- getMyNode
+    liftIO $ atomically $ recoverSentJobs mynode
     launchJobsForNode mynode
 
 
@@ -218,7 +234,7 @@ runJobs= forkCloud $ do
   launchJobsForNode node= do
     mynode <- getMyNode
     claimed <- liftIO $ atomically $ claimJobs node mynode
-    job@(Job dbr _ _ _) <- for $ reverse claimed
+    job@(Job dbr _ _ _ _) <- for $ reverse claimed
 
     let (s,clos) = getSessClosure dbr ::  (SessionId, ClosureId)
 

@@ -89,7 +89,7 @@ setBuffSize, getBuffSize,
 #endif
 
 -- * Session management
-newSession, setSession, getSession,genSessionId,
+newSession, setSession, getSession,genSessionId, idempotent,
 
 #ifndef BROWSER
 -- * REST API

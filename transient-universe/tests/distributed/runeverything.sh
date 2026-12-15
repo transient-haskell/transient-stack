@@ -16,7 +16,7 @@ cabal build --offline lib:transient lib:transient-universe || exit 255
 for t in AppWait:appwait SeqFail:seqfail AppRestart:apprestart AppThree:appthree AppMore:appmore \
          MultiUser:multiuser CollectTest:collecttest RunAtRestart:runatrestart AppMinput:appminput \
          ParseSerial:parseserial AppJob:ajob ConnectNodes:connectnodes \
-         Federated:federated StreamCut:streamcut ClaimJobs:claimjobs; do
+         Federated:federated StreamCut:streamcut ClaimJobs:claimjobs LostSend:lostsend; do
   src=${t%%:*}; bin=${t##*:}
   rm -f $S/$bin
   cabal exec --offline -- ghc -package transient -package transient-universe -package bytestring -package directory \

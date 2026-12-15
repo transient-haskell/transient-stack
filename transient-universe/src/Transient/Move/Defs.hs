@@ -16,6 +16,7 @@ import qualified Data.ByteString.Builder.Internal as BI
 import Data.String (IsString(..))
 import qualified Data.TCache.DefaultPersistence as TC
 import Data.TCache  hiding (onNothing)
+import Data.TCache.IndexQuery
 
 import GHC.Generics
 import Data.Coerce
@@ -145,7 +146,15 @@ newtype ClosToRespond= ClosToRespond (DBRef LocalClosure) -- {remSession :: Sess
 -- data ConcurrentClosure= ConcurrentClosure (DBRef LocalClosure)
 
 
--- | Broadcast message: a node signals it is ready to resume unfinished jobs.
+-- | A node is alive: the jobs that wait for it can be launched (see 'Transient.Move.Job.runJobs'). It is a mailbox
+-- message, emitted in these cases:
+--
+--  * a node that starts with its jobs greets the nodes that it knows. This is the only one that goes through the network;
+--
+--  * a connection from a node is accepted, or a connection to a node is established. It is local, and it covers a link
+--    that recovers with both nodes alive.
+--
+-- So several of them can arrive for the same recovery: each job is claimed only once ('Transient.Move.Job.claimJobs').
 newtype Ping = Ping Node
 
 -- | A cluster node identified by host and port, with an optional connection pool
@@ -400,8 +409,12 @@ modifyLog f= do
 -- and any error string from the last failed attempt.
 data Job= Job {jobClosure :: DBRef LocalClosure,jobNode :: Node, jobError :: Maybe String
               ,jobScoped :: Bool  -- ^ created by 'Transient.Move.Job.jobTask': it is not closed by the sending of a call
+              ,jobSent :: Maybe (DBRef LocalClosure)
+              -- ^ a call has been sent to 'jobNode' from this closure and its answer is awaited (see 'confirmJob'). It is
+              -- not a closure that descends from 'jobClosure': what follows a 'Transient.Move.Job.job' hangs from the
+              -- closure that was before it
               }  deriving (Typeable,Read,Show)
-instance TC.Indexable Job where key (Job dbr  _ _ _)= 'J':keyObjDBRef dbr
+instance TC.Indexable Job where key (Job dbr  _ _ _ _)= 'J':keyObjDBRef dbr
 
 -- | Build the TCache key for a 'LocalClosure': @\<closureId\>-\<sessionId\>@.
 kLocalClos (SessionId idSess) (ClosureId clos) = BC.unpack clos <> "-" <> BC.unpack idSess
@@ -460,10 +473,32 @@ delJob j = do
   mj <- readDBRef dbr
   when (isJust mj) $ delDBRef dbr >> addJobRef (-1) (jobClosure j)
 
+-- | A message has arrived for the closure @dbr@: the jobs that sent from it and wait for the answer of the other node
+-- are confirmed, so they are deleted. A write in a socket is not a delivery: this is what closes the job. If the answer
+-- is lost, the job stays and the call is sent again: it is "at least once".
+confirmJob :: DBRef LocalClosure -> STM ()
+#ifndef BROWSER
+confirmJob dbr = do
+  refs <- jobSent .==. Just dbr :: STM [DBRef Job]
+  forM_ refs $ \ref -> readDBRef ref >>= mapM_ delJob
+#else
+confirmJob _ = return ()
+#endif
+
 dbClos0= getDBRef $ kLocalClos sessionId0 closureId0 :: DBRef LocalClosure
 
 sessionId0= SessionId "0"
 closureId0= ClosureId "0"
+
+-- | Separates a session from the random suffix that 'Transient.Move.Internals.idempotent' adds to it. It is not used in
+-- the keys of closures ('-'), in the messages ('/') nor in the names of hosts.
+idempotentMark :: Char
+idempotentMark = '^'
+
+-- | A session made by 'Transient.Move.Internals.idempotent': the calls sent from it are not executed twice in the called
+-- node.
+isIdempotent :: SessionId -> Bool
+isIdempotent (SessionId s) = BC.elem idempotentMark s
 
 -- | The closure of origin of a message that orders to kill what hangs from the closure of destination in the receiver node
 killClosureId= ClosureId "kill"
