@@ -24,11 +24,33 @@ library
     hs-source-dirs: src
     exposed-modules:
            Transient.TLS
+           Transient.TLS.Auth
+           Transient.TLS.CIP30
     if !impl(ghcjs >=0.1)
         build-depends:
             base >=4.8 && <5.9, tls < 2, cryptonite >= 0.30, transient , transient-universe >= 0.6.0.0,
             bytestring, data-default, network, crypton-x509-store,  crypton-x509-system, mtl, directory,
-            crypton-x509, crypton-x509-validation
+            crypton-x509, crypton-x509-validation, memory, time, containers, text, aeson, process
     if impl(ghcjs >=0.1)
         build-depends:
             base >=4.8
+
+test-suite auth-test
+    type: exitcode-stdio-1.0
+    main-is: AuthTest.hs
+    hs-source-dirs: tests
+    default-language: Haskell2010
+    build-depends: base, bytestring, directory, case-insensitive, transient, transient-universe, transient-universe-tls
+
+test-suite cip30-test
+    type: exitcode-stdio-1.0
+    main-is: CIP30Test.hs
+    hs-source-dirs: tests
+    default-language: Haskell2010
+    build-depends: base, bytestring, cryptonite, memory, transient-universe-tls
+
+executable cip30-sign
+    main-is: CIP30Sign.hs
+    hs-source-dirs: tests
+    default-language: Haskell2010
+    build-depends: base, bytestring, cryptonite, memory

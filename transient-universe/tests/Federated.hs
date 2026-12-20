@@ -21,11 +21,10 @@ main = keep $ initNode $ inputNodes <|> do
   local $ option ("go" :: String) "go"
   base <- localIO $ read <$> getEnv "BASE"
   nodes <- localIO $ mapM (\i -> createNode "127.0.0.1" (base + i)) [0 .. 4]
-  let peers = take 2 nodes
-      workers = drop 2 nodes
+  let workers = drop 2 nodes
   me <- local getMyNode
   let mine = if nodePort me == base then take 2 workers else drop 2 (take 3 workers) -- peer 0: two workers, peer 1: one
   -- the workers announce themselves to the peer at runtime, when it is already collecting
   localIO $ void $ forkIO $ do threadDelay 600000; forM_ mine $ \w -> putMailbox' ("workers-" ++ show (nodePort me)) w
-  r <- federated peers 2500000 (local $ nodePort <$> getMyNode)
+  r <- federated 2500000 (local $ nodePort <$> getMyNode)
   localIO $ appendFile "RESULT.txt" (show (nodePort me, sort r) ++ "\n")

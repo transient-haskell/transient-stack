@@ -5,7 +5,6 @@
 [![Stackage LTS](http://stackage.org/package/transient-universe/badge/lts)](http://stackage.org/lts/package/transient-universe)
 [![Stackage Nightly](http://stackage.org/package/transient-universe/badge/nightly)](http://stackage.org/nightly/package/transient-universe)
 [![Build Status](https://travis-ci.org/transient-haskell/transient-universe.png?branch=master)](https://travis-ci.org/transient-haskell/transient-universe)
-[![Gitter](https://badges.gitter.im/theam/haskell-do.svg)](https://gitter.im/Transient-Transient-Universe-HPlay/Lobby?utm_source=share-link&utm_medium=link&utm_campaign=share-link)
 
 See the [Wiki](https://github.com/agocorona/transient/wiki)
 
@@ -82,8 +81,6 @@ Map-reduce
 ==========
 transient-universe implements map-reduce in the style of [spark](http://spark.apache.org) as a particular case. It is at the same time a hard test of the distributed primitives since it involves a complex choreography of movement of computations. It supports in memory operations and caching. Resilience (restart from the last checkpoint in case of failure) is not implemented but it is foreseen.
 
-Look at [this article](https://www.schoolofhaskell.com/user/agocorona/estimation-of-using-distributed-computing-streaming-transient-effects-vi-1#distributed-datasets)
-
 There is a runnable example: [DistrbDataSets.hs](https://github.com/agocorona/transient-universe/blob/master/examples/DistrbDataSets.hs) that you can executed with:
 
 > runghc ./examples/DistrbDataSets.hs
@@ -109,8 +106,6 @@ How to run the ghcjs example:
 
 See the  distributed examples in the [transient-examples](https://github.com/transient-haskell/transient) repository
 
-See this [video](https://www.livecoding.tv/agocorona/videos/Ke1Qz-seamless-composable-web-programming) to see this example running:
-
 The test program run among other things, two copies of a widget that start, stop and display a counter that run in the server.
 
 Documentation
@@ -118,16 +113,14 @@ Documentation
 
 The [Wiki](https://github.com/agocorona/transient/wiki) is more user oriented
 
-My video sessions in [livecoding.tv](https://www.livecoding.tv/agocorona/videos/) not intended as tutorials or presentations, but show some of the latest features running.
+The articles are more technical. They were published on sites that no longer exist (fpcomplete.com/user, schoolofhaskell.com), so they have no links:
 
-The articles are more technical:
-
-- [Philosophy, async, parallelism, thread control, events, Session state](https://www.fpcomplete.com/user/agocorona/EDSL-for-hard-working-IT-programmers?show=tutorials)
-- [Backtracking and undoing IO transactions](https://www.fpcomplete.com/user/agocorona/the-hardworking-programmer-ii-practical-backtracking-to-undo-actions?show=tutorials)
-- [Non-deterministic list like processing, multithreading](https://www.fpcomplete.com/user/agocorona/beautiful-parallel-non-determinism-transient-effects-iii?show=tutorials)
-- [Distributed computing](https://www.fpcomplete.com/user/agocorona/moving-haskell-processes-between-nodes-transient-effects-iv?show=tutorials)
-- [Publish-Subscribe variables](https://www.schoolofhaskell.com/user/agocorona/publish-subscribe-variables-transient-effects-v)
-- [Distributed streaming, map-reduce](https://www.schoolofhaskell.com/user/agocorona/estimation-of-using-distributed-computing-streaming-transient-effects-vi-1)
+- Philosophy, async, parallelism, thread control, events, Session state
+- Backtracking and undoing IO transactions
+- Non-deterministic list like processing, multithreading
+- Distributed computing
+- Publish-Subscribe variables
+- Distributed streaming, map-reduce
 
 These articles contain executable examples (not now, since the site no longer support the execution of Haskell snippets).
 

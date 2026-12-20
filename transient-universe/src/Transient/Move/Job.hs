@@ -46,9 +46,6 @@ import Control.Concurrent(threadDelay)
 -- when the program is restarted if it executes `runJobs`.
 --
 -- if the thread and all his children becomes inactive the job is removed and it is no longer activated when the program restarts. Until then, the job can send new processes down to the next statements of the monad
--- https://gitter.im/Transient-Transient-Universe-HPlay/Lobby?at=6317a1c49d3c186299eb6db3
-
--- The above one does not work. use this:
 -- https://matrix.to/#/!kThWcanpHQZJuFHvcB:gitter.im/$RuHHrgBX410PbJV5TBVEStNGoZgLhBl1SKh6ogxQurk?via=gitter.im&via=matrix.org&via=matrix.freyachat.eu
 
 -- Or search for "On-flow jobs for better composability and clean program design & ease verification"
@@ -127,6 +124,8 @@ jobWith scoped mname  =  local  $ sandboxData (ofType:: PrevClos) $ do
   myNode <- getMyNode
   let this= Job { jobClosure = thisclos, jobNode = myNode, jobError = Nothing, jobScoped = scoped, jobSent = Nothing }
   liftIO $ atomically $ newJob this
+  -- a job is a promise that the computation will finish even if the process dies: it is on disk before the program goes on
+  liftIO syncCache
 
   setData  this
   onException $ \(e :: SomeException) -> do

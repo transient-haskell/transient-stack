@@ -427,11 +427,13 @@ optionEndpoints = do
 -- | Flush any pending @Set-Cookie@ headers accumulated via 'setCookie' to the connection.
 sendCookies :: Connection -> TransIO ()
 sendCookies conn= do
-      cookies <- getCookiesStr
-      when (not $ BS.null cookies) $ do
-        msend conn cookies
-        -- the cookies are the last of the headers if nothing else is sent: the response may have no body yet
-        closeHeaders conn
+      open <- liftIO $ Set.member (idConn conn) <$> readIORef openHeaders
+      when open $ do
+        cookies <- getCookiesStr
+        when (not $ BS.null cookies) $ do
+          msend conn cookies
+          -- the cookies are the last of the headers if nothing else is sent: the response may have no body yet
+          closeHeaders conn
   where
   getCookies= tryState <|> return (Cookies [])
 
@@ -603,6 +605,7 @@ sendFragment :: BS.ByteString -> TransIO ()
 sendFragment tosend = do
   conn <- tryState
   conn' <- ensureWebConn conn
+  sendCookies conn'   -- the cookies that were set go in the headers of the response, if they are still open
   msend conn' $ jsonChunk tosend
 
 -- | A chunk of the response with one JSON value. The value ends with a line feed: a client that reads the response as a
