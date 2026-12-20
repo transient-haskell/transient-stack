@@ -3,9 +3,6 @@
 # The image is also the CI check: it fails if the stack does not compile.
 FROM haskell:9.6.6
 
-RUN apt-get update && apt-get install -y --no-install-recommends git \
-    && rm -rf /var/lib/apt/lists/*
-
 WORKDIR /transient-stack
 
 # TCache (file-backed STM cache) is a sibling package of the stack.
