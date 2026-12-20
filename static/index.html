@@ -34,7 +34,10 @@
     .branch-btn { visibility: hidden; border: none; background: none; cursor: pointer; padding: 0 4px 0 0; color: #555; }
     .endpoint-item.has-branch > .endpoint-header .branch-btn { visibility: visible; }
     .endpoint-item.collapsed > :not(.endpoint-header) { display: none !important; }
+    .endpoint-desc { white-space: pre-wrap; color: #333; font-size: 0.85rem; margin: 4px 0 2px 0; }
+    .field-help { color: #666; font-size: 0.78rem; margin: 1px 0 4px 0; white-space: pre-wrap; }
     .endpoint-title {
+      white-space: pre-wrap;
       margin-right: auto;
       font-weight: bold;
       cursor: default;
@@ -177,12 +180,13 @@
         (typeof req.reqbody === 'number' || typeof req.reqbody === 'string' || typeof req.reqbody === 'boolean');
       var isObj = method !== 'GET' && req.reqbody && typeof req.reqbody === 'object' && !Array.isArray(req.reqbody);
 
+      var info = item._info;
       if (isPrim) {
         var bodyInput = item._bodyInputId && document.getElementById(item._bodyInputId);
         if (bodyInput) {
           if (bodyInput.type === 'number') body = bodyInput.value === '' ? null : Number(bodyInput.value);
           else if (bodyInput.type === 'checkbox') body = bodyInput.checked;
-          else body = bodyInput.value;
+          else body = isSecret(info, 'body') && bodyInput.value ? '********' : bodyInput.value;
         }
       } else if (isObj) {
         body = {};
@@ -194,7 +198,7 @@
           if (inp) {
             if (inp.type === 'number') body[k] = inp.value === '' ? null : Number(inp.value);
             else if (inp.type === 'checkbox') body[k] = inp.checked;
-            else body[k] = inp.value;
+            else body[k] = isSecret(info, k) && inp.value ? '********' : inp.value;
           }
         }
       }
@@ -207,6 +211,7 @@
 
       var cmd = 'curl -X ' + method;
       cmd += ' \\\n  -H \'Content-Type: application/json\'';
+      if (item._info && item._info.auth) cmd += ' \\\n  -H "Authorization: Bearer $API_KEY"';
 
       var rawHdrs = item._headersTa ? item._headersTa.value : req.reqheaders;
       if (rawHdrs) {
@@ -237,10 +242,11 @@
     // ============================================================
     // curl helper
     // ============================================================
-    function appendCurlToDiv(div, method, url, body, headersTa) {
+    function appendCurlToDiv(div, method, url, body, headersTa, info) {
       // console.log("CURL building for", method, url, "body type:", typeof body);
       let cmd = `curl -X ${method}`;
       cmd += ` \\\n  -H 'Content-Type: application/json'`;
+      if (info && info.auth) cmd += ` \\\n  -H "Authorization: Bearer $API_KEY"`;
 
       const rawHdrs = headersTa ? (headersTa.value || headersTa) : null;
       if (rawHdrs) {
@@ -383,6 +389,50 @@ async function handleResponse(res, container) {
   renderValues(splitJSONValues(pending + decoder.decode(), true).values);
 }
 
+// What the endpoints say about themselves. `msg` is a string, or an object:
+//   { title, description, fields: { <field of the body>: explanation }, params: [ explanation of each parameter of the URL ] }
+// Any other object is shown as readable text, never as JSON (the JSON of the message is behind the button Msg).
+function describeMsg(msg) {
+  if (typeof msg === "string") return { title: msg };
+  if (msg && typeof msg === "object" && !Array.isArray(msg) && typeof msg.title === "string") return msg;
+  return { title: humanize(msg) };
+}
+
+// Fields that hold a secret: the typed text is hidden, and it does not go into the curl that the page shows
+const SECRET_KEY = /password/i;
+function isSecret(info, key) {
+  return SECRET_KEY.test(key) || !!(info && info.secrets && info.secrets.indexOf(key) >= 0);
+}
+function maskBody(body, info) {
+  if (body === null || body === undefined) return body;
+  if (typeof body === "object") {
+    var out = {};
+    Object.keys(body).forEach(function (k) { out[k] = isSecret(info, k) && body[k] ? "********" : body[k]; });
+    return out;
+  }
+  return isSecret(info, "body") && body ? "********" : body;
+}
+
+const TIME_KEY = /(time|ends|expires|lastused|last_used)$/i;
+
+// A value as readable text: lines "name: value", lists one item per line, times as dates
+function humanize(v, ind, key) {
+  ind = ind || "";
+  if (v === null || v === undefined) return "-";
+  if (typeof v === "number" && key && TIME_KEY.test(key) && v > 1e9) return new Date(v * 1000).toLocaleString();
+  if (typeof v !== "object") return String(v);
+  if (Array.isArray(v)) {
+    if (!v.length) return "(none)";
+    if (v.every(function (x) { return x === null || typeof x !== "object"; })) return v.join(", ");
+    return v.map(function (x, i) { return ind + (i + 1) + ".\n" + humanize(x, ind + "  "); }).join("\n");
+  }
+  return Object.keys(v).map(function (k) {
+    var x = v[k];
+    var flat = x === null || typeof x !== "object" || (Array.isArray(x) && x.every(function (y) { return y === null || typeof y !== "object"; }));
+    return flat ? ind + k + ": " + humanize(x, "", k) : ind + k + ":\n" + humanize(x, ind + "  ");
+  }).join("\n");
+}
+
 const renderItem = (item, container) => {
   // console.log("renderItem item =", item, "isArray?", Array.isArray(item));
 
@@ -396,17 +446,13 @@ const renderItem = (item, container) => {
 
   const title = document.createElement("span");
   title.className = "endpoint-title";
-  (function () {
-    if (typeof item === "string") {
-      title.textContent = item;
-    } else if (item && typeof item === "object" && "msg" in item) {
-      // msg puede ser string, número, array u objeto
-      title.textContent = typeof item.msg === "string" ? item.msg : JSON.stringify(item.msg);
-    } else {
-      var jsonStr = JSON.stringify(item, null, 2);
-      title.textContent = jsonStr.split('\n')[0]; // primera línea
-    }
+  const info = (function () {
+    if (typeof item === "string") return { title: item };
+    if (item && typeof item === "object" && "msg" in item) return describeMsg(item.msg);
+    return describeMsg(item);   // a message sent alone with moutput: a text, or { title, description } as the headings of the groups
   })();
+  title.textContent = info.title;
+  if (item && typeof item === "object") item._info = info;
 
   const buttons = document.createElement("span");
   buttons.className = "endpoint-buttons";
@@ -480,6 +526,12 @@ const renderItem = (item, container) => {
   };
   header.insertBefore(branchBtn, header.firstChild);
   wrapper.appendChild(header);
+  if (info.description || info.auth) {
+    const desc = document.createElement("div");
+    desc.className = "endpoint-desc";
+    desc.textContent = (info.description || "") + (info.auth ? "\n\nNeeds a token: log in first (this page then uses your session), or send an API key in the header 'Authorization: Bearer <key>'." + (info.auth.scope ? " The token needs the scope '" + info.auth.scope + "'." : "") : "");
+    wrapper.appendChild(desc);
+  }
   wrapper.appendChild(msgSection);
   wrapper.appendChild(formSection);
   wrapper.appendChild(curlSection);
@@ -557,6 +609,7 @@ if (method !== "GET" && req.reqbody && typeof req.reqbody === "string") {
       method !== "GET" &&
       req.reqbody !== null &&
       req.reqbody !== undefined &&
+      req.reqbody !== "" &&
       (typeof req.reqbody === "number" ||
         typeof req.reqbody === "string" ||
         typeof req.reqbody === "boolean");
@@ -568,10 +621,17 @@ if (method !== "GET" && req.reqbody && typeof req.reqbody === "string") {
 
     // Mostrar inputs de parámetros inmediatamente
     if (hasVars) {
-      Object.keys(vars).forEach(varName => {
+      Object.keys(vars).forEach((varName, i) => {
+        const help = info.params && info.params[i];
         const label = document.createElement("label");
-        label.textContent = `${varName}: `;
+        label.textContent = help ? "" : `${varName}: `;
         label.style.cssText = "display:block;margin-top:4px;";
+        if (help) {
+          const h = document.createElement("div");
+          h.className = "field-help";
+          h.textContent = help;
+          formSection.appendChild(h);
+        }
         const inp = document.createElement("input");
         inp.id = `var_${varName}_${Math.random().toString(16).slice(2)}`;
         inp.type = varName.toLowerCase().includes("int") ? "number" : "text";
@@ -587,6 +647,12 @@ if (method !== "GET" && req.reqbody && typeof req.reqbody === "string") {
       const label = document.createElement("label");
       label.textContent = "body:";
       label.style.cssText = "display:block;margin-top:4px;";
+      if (info.fields && info.fields.body) {
+        const h = document.createElement("div");
+        h.className = "field-help";
+        h.textContent = info.fields.body;
+        formSection.appendChild(h);
+      }
       const inp = document.createElement("input");
       inp.id = `var_body_${Math.random().toString(16).slice(2)}`;
       inp.onkeydown = (e) => { if (e.key === "Enter") btn.click(); };
@@ -597,7 +663,7 @@ if (method !== "GET" && req.reqbody && typeof req.reqbody === "string") {
       } else if (typeof req.reqbody === "boolean") {
         inp.type = "checkbox"; inp.checked = req.reqbody;
       } else {
-        inp.type = "text"; inp.value = req.reqbody;
+        inp.type = isSecret(info, "body") ? "password" : "text"; inp.value = req.reqbody;
       }
       formSection.appendChild(label);
       formSection.appendChild(inp);
@@ -607,6 +673,13 @@ if (method !== "GET" && req.reqbody && typeof req.reqbody === "string") {
         const label = document.createElement("label");
         label.textContent = `${key}: `;
         label.style.cssText = "display:block;margin-top:4px;";
+        formSection.appendChild(label);
+        if (info.fields && info.fields[key]) {
+          const h = document.createElement("div");
+          h.className = "field-help";
+          h.textContent = info.fields[key];
+          formSection.appendChild(h);
+        }
         const inp = document.createElement("input");
         inp.id = `body_${key}_${Math.random().toString(16).slice(2)}`;
         inp.onkeydown = (e) => { if (e.key === "Enter") btn.click(); };
@@ -616,10 +689,9 @@ if (method !== "GET" && req.reqbody && typeof req.reqbody === "string") {
         } else if (typeof value === "boolean") {
           inp.type = "checkbox"; inp.checked = value;
         } else {
-          inp.type = "text"; inp.value = value ?? "";
+          inp.type = isSecret(info, key) ? "password" : "text"; inp.value = value ?? "";
         }
         item._bodyFieldIds[key] = inp.id;
-        formSection.appendChild(label);
         formSection.appendChild(inp);
       });
     }
@@ -684,7 +756,7 @@ if (method !== "GET" && req.reqbody && typeof req.reqbody === "string") {
         try {
           console.log("SEND", method, finalUrl);
           const res = await fetch(finalUrl, { method, headers: { "Content-Type": "application/json" } });
-          appendCurlToDiv(curlSection, method, finalUrl, undefined, headersTa);
+          appendCurlToDiv(curlSection, method, finalUrl, undefined, headersTa, info);
           await handleResponse(res, wrapper);
         } catch (e) {
           console.error(e);
@@ -712,7 +784,7 @@ if (method !== "GET" && req.reqbody && typeof req.reqbody === "string") {
       try {
         console.log("SEND", method, finalUrl, fetchOpts.body || "(no body)");
         const res = await fetch(finalUrl, fetchOpts);
-        appendCurlToDiv(curlSection, method, finalUrl, body, headersTa);
+        appendCurlToDiv(curlSection, method, finalUrl, maskBody(body, info), headersTa, info);
         await handleResponse(res, wrapper);
       } catch (e) {
         console.error(e);
