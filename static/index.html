@@ -228,9 +228,10 @@
         cmd += ' \\\n  -H \'Cookie: ' + document.cookie + '\'';
       }
 
-      if (body !== undefined && body !== null && method !== 'GET') {
+      if (method !== 'GET') {   // the console always sends JSON: no data at all is the empty text
+        if (body === undefined || body === null) body = '';
         try {
-          var bodyStr = typeof body === 'string' ? body : JSON.stringify(body);
+          var bodyStr = JSON.stringify(body);
           cmd += ' \\\n  -d \'' + bodyStr.replace(/'/g, '\'\\\'\'') + '\'';
         } catch (e) {}
       }
@@ -262,9 +263,10 @@
         cmd += ` \\\n  -H 'Cookie: ${document.cookie}'`;
       }
 
-      if (body !== undefined && body !== null && method !== 'GET') {
+      if (method !== 'GET') {   // the console always sends JSON: no data at all is the empty text
+        if (body === undefined || body === null) body = '';
         try {
-          const s = typeof body === 'string' ? body : JSON.stringify(body);
+          const s = JSON.stringify(body);
           cmd += ` \\\n  -d '${s.replace(/'/g, "'\\''")}'`;
         } catch (e) {
           console.error("JSON.stringify body failed", e, body);
@@ -355,7 +357,7 @@ async function handleResponse(res, container) {
     if (Array.isArray(v)) v.forEach(it => renderItem(it, container));
     else renderItem(v, container);
   };
-  const renderValues = (texts) => texts.forEach(t => {
+  const renderValues = (texts) => texts.filter(t => t.trim() !== "").forEach(t => {
     try { render(JSON.parse(t)); }
     catch (e) { console.warn("PARSE FAIL:", e.message, "chunk:", t.substring(0, 120)); }
   });
@@ -394,7 +396,7 @@ async function handleResponse(res, container) {
 // Any other object is shown as readable text, never as JSON (the JSON of the message is behind the button Msg).
 function describeMsg(msg) {
   if (typeof msg === "string") return { title: msg };
-  if (msg && typeof msg === "object" && !Array.isArray(msg) && typeof msg.title === "string") return msg;
+  if (msg && typeof msg === "object" && !Array.isArray(msg) && typeof msg.title === "string") return Object.assign({}, msg);   // a copy: a heading is its own msg and would point to itself
   return { title: humanize(msg) };
 }
 
@@ -609,7 +611,7 @@ if (method !== "GET" && req.reqbody && typeof req.reqbody === "string") {
       method !== "GET" &&
       req.reqbody !== null &&
       req.reqbody !== undefined &&
-      req.reqbody !== "" &&
+      (req.reqbody !== "" || !!(info.fields && info.fields.body)) &&   // an empty text is "no body" unless the endpoint explains its body
       (typeof req.reqbody === "number" ||
         typeof req.reqbody === "string" ||
         typeof req.reqbody === "boolean");

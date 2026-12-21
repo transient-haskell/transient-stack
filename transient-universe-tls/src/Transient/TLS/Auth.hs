@@ -764,7 +764,7 @@ authManagement auth = foldr1 (<|>) [publishn True ["General", g] e | (g, e) <- r
     withCaller (Just "keys") $ \p -> onAll (liftIO $ keysOf auth (owner p)) >>= moutput
 
   revokeE = do
-    i :: String <- minput "revokeKey" (helpAuth (Just "keys") "Revoke an API key" "The key stops working at once. You can revoke your own keys; only an administrator (scope *) can revoke the keys of others. Needs the scope 'keys'." [] ["The id of the key (the 'id' that listKeys shows), not the key itself."])
+    i :: String <- minput "revokeKey" (helpAuth (Just "keys") "Revoke an API key" "The key stops working at once. You can revoke your own keys; only an administrator (scope *) can revoke the keys of others. Needs the scope 'keys'." [] ["The id of the key (the 'id' that 'List my API keys' shows), not the key itself."])
     withCaller (Just "keys") $ \p -> do
       mine <- onAll $ liftIO $ map keyId <$> keysOf auth (owner p)
       if i `elem` mine || can p "*"
@@ -772,7 +772,7 @@ authManagement auth = foldr1 (<|>) [publishn True ["General", g] e | (g, e) <- r
         else denied
 
   rotateE = do
-    i :: String <- minput "rotateKey" (helpAuth (Just "keys") "Replace an API key by a new one" "Makes a new key with the same owner, scopes and expiration, and shows it once. The old key keeps working for 24 hours, so you have time to change the programs that use it, and then it stops. Needs the scope 'keys'." [] ["The id of the key to replace (the 'id' that listKeys shows)."])
+    i :: String <- minput "rotateKey" (helpAuth (Just "keys") "Replace an API key by a new one" "Makes a new key with the same owner, scopes and expiration, and shows it once. The old key keeps working for 24 hours, so you have time to change the programs that use it, and then it stops. Needs the scope 'keys'." [] ["The id of the key to replace (the 'id' that 'List my API keys' shows)."])
     withCaller (Just "keys") $ \p -> do
       mine <- onAll $ liftIO $ map keyId <$> keysOf auth (owner p)
       if i `elem` mine || can p "*"
@@ -794,7 +794,7 @@ authManagement auth = foldr1 (<|>) [publishn True ["General", g] e | (g, e) <- r
       moutput (if ok then "password changed" else "wrong password, or the new one has fewer than 10 characters" :: String)
 
   createUserE = do
-    POSTData (NewUser who pw scopeList) <- minput "createUser" (helpAuth (Just "users") "Make a user" "Makes a user who can log in with email and password. Needs the scope 'users'. You can only give scopes that you have yourself." [("userEmail", "The email of the user. It is the identity of the user and where the codes to recover the password are sent."), ("userPassword", "The first password, at least 10 characters. The user should change it with changePassword."), ("userScopes", "What the user may do, separated by commas, for example: read,keys. role:<name> adds the scopes of a role.")] [])
+    POSTData (NewUser who pw scopeList) <- minput "createUser" (helpAuth (Just "users") "Make a user" "Makes a user who can log in with email and password. Needs the scope 'users'. You can only give scopes that you have yourself." [("userEmail", "The email of the user. It is the identity of the user and where the codes to recover the password are sent."), ("userPassword", "The first password, at least 10 characters. The user should change it with 'Change my password'."), ("userScopes", "What the user may do, separated by commas, for example: read,keys. role:<name> adds the scopes of a role.")] [])
     withCaller (Just "users") $ \p -> do
       let sc = words $ map (\c -> if c == ',' then ' ' else c) scopeList
       if all (can p) sc
@@ -802,11 +802,11 @@ authManagement auth = foldr1 (<|>) [publishn True ["General", g] e | (g, e) <- r
         else denied
 
   listSessionsE = do
-    POSTData (_ :: String) <- minput "listSessions" (helpAuth Nothing "List my sessions" "Shows the browsers where you are logged in: an id and when each session ends. Use the id with closeSession. It needs no data: just press Send." [] [])
+    POSTData (_ :: String) <- minput "listSessions" (helpAuth Nothing "List my sessions" "Shows the browsers where you are logged in: an id and when each session ends. Use the id with 'Close one of my sessions'. It needs no data: just press Send." [] [])
     withCaller Nothing $ \p -> onAll (liftIO $ sessionsOf auth (owner p)) >>= moutput
 
   closeSessionE = do
-    i :: String <- minput "closeSession" (helpAuth Nothing "Close one of my sessions" "Logs out another browser of yours. Closing a session of somebody else is not possible." [] ["The id of the session (the 'id' that listSessions shows), or the word 'others' to close all of them except this one."])
+    i :: String <- minput "closeSession" (helpAuth Nothing "Close one of my sessions" "Logs out another browser of yours. Closing a session of somebody else is not possible." [] ["The id of the session (the 'id' that 'List my sessions' shows), or the word 'others' to close all of them except this one."])
     withCaller Nothing $ \p ->
       if i == "others"
         then onAll (getCookie "session" >>= \t -> liftIO $ closeOtherSessions auth (owner p) (BC.unpack <$> t)) >> moutput ("closed" :: String)
@@ -819,25 +819,25 @@ authManagement auth = foldr1 (<|>) [publishn True ["General", g] e | (g, e) <- r
     if | not open -> moutput ("sign-up is closed: ask an administrator for an account" :: String)
        | not (validEmail who) -> moutput ("that does not look like an email address" :: String)
        | length pw < minPasswordLength -> moutput ("the password needs at least " ++ show minPasswordLength ++ " characters")
-       | otherwise -> onAll (liftIO $ signUp auth who pw) >> moutput ("if the email can be used, a message with a code has been sent to it: use the code in verifyEmail" :: String)
+       | otherwise -> onAll (liftIO $ signUp auth who pw) >> moutput ("if the email can be used, a message with a code has been sent to it: use the code in 'Sign up: confirm the email'" :: String)
 
   verifyEmailE = do
-    code' :: String <- minput "verifyEmail" (help "Sign up: confirm the email" "Finishes the sign-up: the account is made and you can log in with the email and the password you chose. A code works once, for 30 minutes." [] ["The code of the message that signUp sent to your email."])
+    code' :: String <- minput "verifyEmail" (help "Sign up: confirm the email" "Finishes the sign-up: the account is made and you can log in with the email and the password you chose. A code works once, for 30 minutes." [] ["The code of the message that 'Sign up: make an account' sent to your email."])
     ok <- onAll $ liftIO $ verifyEmail auth code'
-    moutput (if ok then "account created: now you can log in with loginPassword" else "invalid or expired code" :: String)
+    moutput (if ok then "account created: now you can log in with 'Log in with email and password'" else "invalid or expired code" :: String)
 
   requestResetE = do
-    who :: String <- minput "requestReset" (help "I forgot my password" "Starts the recovery of a password. If the email belongs to a user, a message with a code is sent to it (the code lasts 30 minutes, and only one message a minute is sent). The answer is always the same, so nobody can find out which emails are users. Then use resetPassword with the code." [] ["The email of the user who forgot the password."])
+    who :: String <- minput "requestReset" (help "I forgot my password" "Starts the recovery of a password. If the email belongs to a user, a message with a code is sent to it (the code lasts 30 minutes, and only one message a minute is sent). The answer is always the same, so nobody can find out which emails are users. Then use 'Set a new password with the code of the message' with the code." [] ["The email of the user who forgot the password."])
     onAll $ liftIO $ requestReset auth who
     moutput ("if the email belongs to a user, a message has been sent" :: String)
 
   resetPasswordE = do
-    POSTData (ResetRequest c new) <- minput "resetPassword" (help "Set a new password with the code of the message" "Sets the password of the user to whom the code was sent. A code works once. All the sessions of that user are closed." [("resetCode", "The code of the message that requestReset sent."), ("resetNewPassword", "The new password: at least 10 characters.")] [])
+    POSTData (ResetRequest c new) <- minput "resetPassword" (help "Set a new password with the code of the message" "Sets the password of the user to whom the code was sent. A code works once. All the sessions of that user are closed." [("resetCode", "The code of the message that 'I forgot my password' sent."), ("resetNewPassword", "The new password: at least 10 characters.")] [])
     ok <- onAll $ liftIO $ resetPassword auth c new
     moutput (if ok then "password changed" else "invalid or expired code, or the new password has fewer than 10 characters" :: String)
 
   enableTotpE = do
-    POSTData (_ :: String) <- minput "enableTotp" (helpAuth Nothing "Activate the second factor (step 1)" "Starts the second factor with an authenticator application (Google Authenticator, Aegis, Authy...). The answer is a secret: type it in the application, or open the otpauth link. The second factor is not active until you confirm it with confirmTotp. It needs no data: just press Send." [] [])
+    POSTData (_ :: String) <- minput "enableTotp" (helpAuth Nothing "Activate the second factor (step 1)" "Starts the second factor with an authenticator application (Google Authenticator, Aegis, Authy...). The answer is a secret: type it in the application, or open the otpauth link. The second factor is not active until you confirm it with 'Activate the second factor (step 2)'. It needs no data: just press Send." [] [])
     withCaller Nothing $ \p -> onAll (liftIO $ beginTotp auth (owner p)) >>= \r -> case r of
       Nothing -> moutput ("not possible: you are not a user, or you have it already" :: String)
       Just secret -> moutput $ "secret (base32): " ++ secret ++ "\notpauth://totp/" ++ owner p ++ "?secret=" ++ secret
