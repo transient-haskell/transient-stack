@@ -34,6 +34,7 @@ module Transient.Move.Web
     optionEndpoints,
     getCookie,
     setCookie,
+    setStatus,
     
   )
 where
@@ -589,6 +590,7 @@ mstream stream = do
       node <- liftIO $ readIORef $ remoteNode conn
       previous <- liftIO $ do
         atomicModifyIORef' keptResponses $ \m -> (Set.insert (idConn conn) m, ())
+        writeHead (idConn conn)   -- a stream does not make the client wait for its first message to know the status
         atomicModifyIORef' sessionStreams $ \m -> case node of
           Just n  -> (M.insert (nodeHost n) conn m, M.lookup (nodeHost n) m)
           Nothing -> (m, Nothing)
@@ -598,6 +600,15 @@ mstream stream = do
         liftIO $ atomicModifyIORef' keptResponses $ \m -> (Set.delete (idConn conn) m, ())
         endResponse conn
   stream
+
+-- | Sets the status of the response being served. It counts until the first byte of the response is written: a stream that
+-- has started keeps the status it had. A response that does not call it is a 200.
+--
+-- > setStatus 403 >> moutput "denied"
+setStatus :: Int -> TransIO ()
+setStatus status= do
+  conn <- tryState
+  liftIO $ setResponseStatus (idConn conn) status
 
 -- | Send a raw JSON fragment over the current chunked HTTP connection.
 -- Resolves the live browser connection via 'ensureWebConn' before sending.

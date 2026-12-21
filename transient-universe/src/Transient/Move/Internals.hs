@@ -1182,7 +1182,7 @@ msendTry retry con bs = do
       Just (HTTPS2Node ctx) -> liftIO $ modifyMVar_ blocked (const $ do
             tr "HTTPS2NODE SEND"
             open <- Set.member (idConn con') <$> readIORef responses
-            when open $ sendTLSData ctx $ bs -- <> "\r\n"
+            when open $ writeHead (idConn con') >> sendTLSData ctx bs -- <> "\r\n"
             TOD time _ <- getClockTime
             return $ Just time)
       Just (Node2Web sconn) -> do
@@ -2285,7 +2285,9 @@ listenNew port conn' = do
 
               -- the headers are left open (without the blank line that ends them) so that the cookies that the program sets
               -- go inside them: the first thing sent that is not a header (or 'closeHeaders') ends them
-              liftIO $ SBSL.sendAll sock $ "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n"
+              -- the status line and the fixed headers are written with the first byte of the response: until then the program can
+              -- change the status ('Transient.Move.Web.setStatus')
+              liftIO $ atomicModifyIORef' pendingHeads $ \m -> (M.insert (idConn conn) (200, sock) m, ())
               liftIO $ atomicModifyIORef' openHeaders $ \hs -> (Set.insert (idConn conn) hs, ())
               -- the response is open until the computation that serves the request ends it (see 'Transient.Move.Web.endWithResponse')
               liftIO $ atomicModifyIORef' responses $ \m -> (Set.insert (idConn conn) m, ())
@@ -2477,7 +2479,7 @@ endResponse conn= do
           closeHeadersUnless False cid sock
           SBSL.sendAll sock endChunk
           return $ vers == http10 || lookup "Connection" headers == Just "close"
-        Just (HTTPS2Node ctx) -> sendTLSData ctx endChunk >> return False
+        Just (HTTPS2Node ctx) -> writeHead cid >> sendTLSData ctx endChunk >> return False
         _ -> return False)
       `catch` \(_ :: IOException) -> return True
     return (time, close)
@@ -2486,8 +2488,32 @@ endResponse conn= do
 -- | If the headers of the response are open and the data to send is not a header (@isHeader@), ends them.
 closeHeadersUnless :: Bool -> Int -> NS.Socket -> IO ()
 closeHeadersUnless isHeader cid sock= do
+  writeHead cid
   wasOpen <- atomicModifyIORef' openHeaders $ \hs -> (if isHeader then hs else Set.delete cid hs, Set.member cid hs)
   when (wasOpen && not isHeader) $ SBSL.sendAll sock "\r\n"
+
+-- | The responses whose status line is not written yet, with their status and the socket of the client.
+{-# NOINLINE pendingHeads #-}
+pendingHeads :: IORef (M.Map Int (Int, NS.Socket))
+pendingHeads= unsafePerformIO $ newIORef M.empty
+
+-- | Writes the status line and the fixed headers of the response of the connection, if they are not written yet.
+-- Everything that is written to a response goes after them. A stream writes them when it starts ('Transient.Move.Web.mstream'),
+-- so that the client does not wait for its first message to know that the response has begun.
+writeHead :: Int -> IO ()
+writeHead cid= do
+  pending <- atomicModifyIORef' pendingHeads $ \m -> (M.delete cid m, M.lookup cid m)
+  forM_ pending $ \(status, sock) -> SBSL.sendAll sock $ BS.pack $
+    "HTTP/1.1 " <> show status <> " " <> reasonOf status <> "\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n"
+  where
+  reasonOf st= case st of
+    200 -> "OK"; 201 -> "Created"; 202 -> "Accepted"; 204 -> "No Content"; 400 -> "Bad Request"; 401 -> "Unauthorized"
+    403 -> "Forbidden"; 404 -> "Not Found"; 409 -> "Conflict"; 429 -> "Too Many Requests"; 500 -> "Internal Server Error"
+    _   -> "Status"
+
+-- | Changes the status of the response of the connection. It counts until the first byte of the response is written.
+setResponseStatus :: Int -> Int -> IO ()
+setResponseStatus cid status= atomicModifyIORef' pendingHeads $ \m -> (M.adjust (\(_, sock) -> (status, sock)) cid m, ())
 
 header200Chunked= BS.pack "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n"
 

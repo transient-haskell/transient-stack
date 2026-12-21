@@ -35,6 +35,11 @@
     .endpoint-item.has-branch > .endpoint-header .branch-btn { visibility: visible; }
     .endpoint-item.collapsed > :not(.endpoint-header) { display: none !important; }
     .endpoint-desc { white-space: pre-wrap; color: #333; font-size: 0.85rem; margin: 4px 0 2px 0; }
+    .method-badge { font-size: 0.7rem; font-weight: normal; color: #555; border: 1px solid #bbb; border-radius: 3px; padding: 0 4px; margin-right: 6px; white-space: nowrap; }
+    .field-type { color: #888; font-size: 0.75rem; }
+    .raw-bar { margin: 4px 0 0 0; font-size: 0.78rem; color: #444; }
+    .raw-bar .status-bad { color: #b00020; font-weight: bold; }
+    .raw-bar pre { background: #2d2d2d; color: #f8f8f2; padding: 8px; border-radius: 4px; overflow-x: auto; white-space: pre-wrap; word-break: break-all; margin: 4px 0 0 0; }
     .field-help { color: #666; font-size: 0.78rem; margin: 1px 0 4px 0; white-space: pre-wrap; }
     .endpoint-title {
       white-space: pre-wrap;
@@ -353,6 +358,31 @@ function showCut(container) {
 }
 
 async function handleResponse(res, container) {
+  let raw = "";
+  try { await readResponse(res, container, t => { raw += t; }); }
+  finally { showRaw(res, container, raw); }
+}
+
+// The status of the response and, behind a button, the response as the server sent it
+function showRaw(res, container, raw) {
+  container.querySelectorAll(":scope > .raw-bar").forEach(b => b.remove());
+  const bar = document.createElement("div");
+  bar.className = "raw-bar";
+  const status = document.createElement("span");
+  status.textContent = "Response " + res.status + (res.statusText ? " " + res.statusText : "");
+  if (res.status >= 400) status.className = "status-bad";
+  const btn = document.createElement("button");
+  btn.textContent = "view raw response";
+  btn.style.cssText = "margin-left:8px;padding:0 6px;font-size:0.75rem;";
+  const pre = document.createElement("pre");
+  pre.style.display = "none";
+  pre.textContent = "HTTP " + res.status + (res.statusText ? " " + res.statusText : "") + "\n\n" + raw;
+  btn.onclick = () => { pre.style.display = pre.style.display === "none" ? "block" : "none"; };
+  bar.appendChild(status); bar.appendChild(btn); bar.appendChild(pre);
+  container.appendChild(bar);
+}
+
+async function readResponse(res, container, onText) {
   const render = (v) => {
     if (Array.isArray(v)) v.forEach(it => renderItem(it, container));
     else renderItem(v, container);
@@ -364,6 +394,7 @@ async function handleResponse(res, container) {
 
   if (!res.body) {
     const text = await res.text();
+    onText(text);
     renderValues(splitJSONValues(text, true).values);
     return;
   }
@@ -382,7 +413,9 @@ async function handleResponse(res, container) {
       return;
     }
     if (done) break;
-    pending += decoder.decode(value, { stream: true });
+    const piece = decoder.decode(value, { stream: true });
+    onText(piece);
+    pending += piece;
     const r = splitJSONValues(pending, false);
     renderValues(r.values);
     pending = r.rest;
@@ -402,6 +435,15 @@ function describeMsg(msg) {
 
 // Fields that hold a secret: the typed text is hidden, and it does not go into the curl that the page shows
 const SECRET_KEY = /password/i;
+// The type of a field, deduced from its example value (an empty text is a text; null is an optional value)
+function typeOfValue(v) {
+  if (v === null || v === undefined) return "optional";
+  if (typeof v === "number") return "number";
+  if (typeof v === "boolean") return "true/false";
+  if (Array.isArray(v)) return "list";
+  return typeof v === "object" ? "object" : "text";
+}
+
 function isSecret(info, key) {
   return SECRET_KEY.test(key) || !!(info && info.secrets && info.secrets.indexOf(key) >= 0);
 }
@@ -454,6 +496,12 @@ const renderItem = (item, container) => {
     return describeMsg(item);   // a message sent alone with moutput: a text, or { title, description } as the headings of the groups
   })();
   title.textContent = info.title;
+  const reqInfo = item && typeof item === "object" ? item.req : null;
+  const badge = reqInfo ? document.createElement("span") : null;
+  if (badge) {
+    badge.className = "method-badge";
+    badge.textContent = reqInfo.reqtype === "GET" ? "GET: reads" : reqInfo.reqtype + ": sends data, may change something";
+  }
   if (item && typeof item === "object") item._info = info;
 
   const buttons = document.createElement("span");
@@ -517,6 +565,7 @@ const renderItem = (item, container) => {
   }
 
   header.appendChild(title);
+  if (badge) header.appendChild(badge);
   header.appendChild(buttons);
 
   const branchBtn = document.createElement("button");
@@ -626,7 +675,7 @@ if (method !== "GET" && req.reqbody && typeof req.reqbody === "string") {
       Object.keys(vars).forEach((varName, i) => {
         const help = info.params && info.params[i];
         const label = document.createElement("label");
-        label.textContent = help ? "" : `${varName}: `;
+        label.textContent = help ? "" : `${varName} (${varName.toLowerCase().includes("int") ? "number" : "text"}): `;
         label.style.cssText = "display:block;margin-top:4px;";
         if (help) {
           const h = document.createElement("div");
@@ -647,7 +696,7 @@ if (method !== "GET" && req.reqbody && typeof req.reqbody === "string") {
     }
     if (isPrimitiveBody) {
       const label = document.createElement("label");
-      label.textContent = "body:";
+      label.textContent = `body (${typeOfValue(req.reqbody)}):`;
       label.style.cssText = "display:block;margin-top:4px;";
       if (info.fields && info.fields.body) {
         const h = document.createElement("div");
@@ -673,7 +722,7 @@ if (method !== "GET" && req.reqbody && typeof req.reqbody === "string") {
       item._bodyFieldIds = {};
       Object.entries(req.reqbody).forEach(([key, value]) => {
         const label = document.createElement("label");
-        label.textContent = `${key}: `;
+        label.textContent = `${key} (${typeOfValue(value)}${value === null ? ", leave empty if not needed" : ""}): `;
         label.style.cssText = "display:block;margin-top:4px;";
         formSection.appendChild(label);
         if (info.fields && info.fields[key]) {
