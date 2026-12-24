@@ -31,6 +31,8 @@ import Data.TCache hiding (onNothing)
 import qualified Data.ByteString.Char8 as BC
 import Control.Concurrent.MVar
 import Data.Maybe
+import System.Process (callProcess)
+import System.Directory (removeFile)
 #endif
 import Control.Applicative
 import Control.Monad
@@ -310,6 +312,8 @@ storeFailure e = unless (isJust (fromException e :: Maybe AsyncException)) $ do
             writeDBRef ref $ LocalClosure (ClosureId $ BC.pack name) session prev (Fragment path) mv Nothing Nothing Nothing Nothing 1 0
             addJobRef 1 ref     -- stores it and the path to it
         syncCache
+      -- 'keep' writes it with the exception in the file of failures, from where 'replayOption' can run it again
+      setData $ FailureKey $ escape key
       node <- getMyNode
       liftIO $ do
         exe <- getExecutablePath
@@ -319,21 +323,100 @@ storeFailure e = unless (isJust (fromException e :: Maybe AsyncException)) $ do
   -- the command line splits its arguments at ':', and a session that comes from a node has them
   escape = concatMap $ \c -> if c == ':' then "%3A" else [c]
 
--- | Run again the path of an exception, when the console gets @replay <closure>@ (see 'storeFailure')
+-- | The exceptions with a closure to run again, in the file of failures of 'keep': (time, key, text), the oldest first.
+-- They include the ones of the previous executions.
+storedFailures :: IO [(String, String, String)]
+storedFailures = do
+  ls <- (readFile failuresFile >>= \c -> evaluate (length c) >> return (lines c)) `catch` \(_ :: IOException) -> return []
+  return [(t, k, drop 1 r2) | l <- ls, let (t, r1) = break (== '\t') l, let (k, r2) = break (== '\t') (drop 1 r1), k /= "-"]
+
+-- | Lists the exceptions of 'storedFailures' and gets the one that the user chooses, by its number or by its closure.
+-- When the closure is not in the list (a command line @replay/<closure>@) its time and text are empty.
+chooseFailure :: TransIO (String, String, String)
+chooseFailure = do
+  fs <- liftIO storedFailures
+  liftIO $ listFailures fs
+  answer <- input (const True) "number or closure? "
+  return $ case reads answer of
+    [(n, "")] | n >= 1 && n <= length fs -> fs !! (n - 1)
+    _ -> head $ [f | f@(_, k, _) <- fs, k == answer] ++ [("", answer, "")]
+
+listFailures :: [(String, String, String)] -> IO ()
+listFailures fs = lockOut $ do
+  when (null fs) $ putStrLn "no exceptions stored"
+  forM_ (zip [1 :: Int ..] fs) $ \(n, (t, k, e)) -> putStrLn $ show n ++ "  " ++ take 19 t ++ "  " ++ k ++ "  " ++ take 100 e
+
+-- | Run again the path of an exception, when the console gets @replay@. The exceptions of this and of the previous
+-- executions are listed (@failures@ lists them only) and one is chosen by its number or by its closure
+-- (see 'storeFailure')
 replayOption :: TransIO a
-replayOption = do
-  option "replay" "run again the path of an uncaught exception"
-  key <- input (const True) "closure? "
+replayOption = failuresOption <|> exportOption <|> importOption <|> do
+    option "replay" "run again the path of an uncaught exception"
+    (_, key, _) <- chooseFailure
+    runClosure key
+  where
+  failuresOption = do
+    option "failures" "list the uncaught exceptions of this and the previous executions"
+    liftIO $ storedFailures >>= listFailures
+    empty
+
+-- | Pack an exception to send it to the developers: the closures of its path, up to the closure 0, and its line of the file
+-- of failures, in the compressed file @failure-<name>.tar.gz@ of the current directory. It does not carry the rest of
+-- the data of the program. Uses the @tar@ command.
+exportOption :: TransIO a
+exportOption = do
+  option "export" "pack the path of an uncaught exception in a compressed file, to send it to the developers"
+  (t, key, e) <- chooseFailure
+  keys <- liftIO $ closureChain $ getDBRef $ unescape key
+  let file = "failure-" ++ takeWhile (/= '-') key ++ ".tar.gz"
+  liftIO $ do
+    writeFile exportedLine $ t ++ "\t" ++ key ++ "\t" ++ e ++ "\n"
+    callProcess "tar" $ ["czf", file, exportedLine] ++ [".tcachedata/" ++ k | k <- keys]
+    removeFile exportedLine
+    lockOut $ putStrLn $ "exported " ++ show (length keys) ++ " closures to " ++ file
+  empty
+
+-- | The inverse of 'exportOption': unpack a file of it in the current directory, so its exception is in the list of
+-- @failures@ and can be run again here with @replay@.
+importOption :: TransIO a
+importOption = do
+  option "import" "unpack an exception packed with export, to run it again with replay"
+  file <- input (const True) "file? "
+  liftIO $ do
+    callProcess "tar" ["xzf", file]
+    line <- readFile exportedLine
+    appendFile failuresFile line
+    removeFile exportedLine
+    lockOut $ putStrLn "imported: it is in the list of failures"
+  empty
+
+-- | The name in the package of the line of the file of failures
+exportedLine :: FilePath
+exportedLine = "failure.log"
+
+-- | The keys of the closure and of the ones before it, up to (not including) the closure 0, which every program creates
+closureChain :: DBRef LocalClosure -> IO [String]
+closureChain ref
+  | ref == dbClos0 = return []
+  | otherwise = do
+      mc <- atomically $ readDBRef ref
+      case mc of
+        Nothing -> return []
+        Just c  -> (keyObjDBRef ref :) <$> closureChain (prevClos c)
+
+runClosure :: String -> TransIO a
+runClosure key = do
   let (session, clos@(ClosureId name)) = getSessClosure (getDBRef $ unescape key)
   liftIO $ writeIORef replaying $ Just $ BC.unpack name
   (logs, closure0) <- getClosureLog session clos
   states <- gets mfData
   noTrans $ sendToClosure logs session closureId0 states False closure0 False
   empty
-  where
-  unescape ('%':'3':'A':rest) = ':' : unescape rest
-  unescape (c:rest)           = c : unescape rest
-  unescape []                 = []
+
+unescape :: String -> String
+unescape ('%':'3':'A':rest) = ':' : unescape rest
+unescape (c:rest)           = c : unescape rest
+unescape []                 = []
 #endif
 
 -- | Reset the published-endpoint map at the start of each request so stale entries don't accumulate.

@@ -99,5 +99,7 @@ expect "claimjobs: several pings launch each job only once"               'claim
 expect "lostsend: the request of a call is lost, the job sends it again"   'called=1 got=1 jobs=0'                     ./runlost.sh lostreq lostsend 11220 request
 expect "lostsend: the response is lost, the call is executed again"       'called=2 got=1 jobs=0'                     ./runlost.sh lostresp lostsend 11230 response
 
+expect "replay: failures are stored, run again later, packed and run again in an empty directory" 'TEST END 12 of 12' ./runreplay.sh
+
 echo "$((n - FAILS)) of $n scenarios passed"
 exit $FAILS
