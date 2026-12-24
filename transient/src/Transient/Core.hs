@@ -2720,6 +2720,38 @@ getMailbox =  getMailbox' (0 :: Int)
 getMailbox' :: (Typeable key, Ord key, Typeable val) => key -> TransIO val
 getMailbox' mboxid= getEVarFromMailbox' mboxid >>= \ev -> readEVar ev
 
+-- | Raised by 'buffered' (with 'throwt', in the producer's thread) when the filling condition holds.
+-- It carries the number of elements in the buffer.
+newtype BufferAlmostFull = BufferAlmostFull Int deriving Show
+instance Exception BufferAlmostFull
+
+-- | Decouple a push source (`react`, `getMailbox`, ...) from its consumer with a bounded buffer.
+-- The values of @push@ are queued, and the continuation receives them one by one with `waitEvents`.
+--
+-- * @size@: capacity of the buffer. When it is full the producer blocks until the consumer takes an element.
+-- * @almostFull@: filling condition, evaluated with the number of queued elements after each insertion.
+--   When it holds, 'BufferAlmostFull' is thrown with `throwt`, so the program can react (slow down the
+--   source, unsubscribe, shed load) with `onException` before the buffer overflows.
+--
+-- > buffered 1000 (>= 800) getMailbox >>= process
+-- >   `onException` \(BufferAlmostFull n) -> ...
+buffered :: Int -> (Int -> Bool) -> TransIO a -> TransIO a
+buffered size almostFull push = do
+  chan <- liftIO newChan
+  free <- liftIO $ newQSem size
+  used <- liftIO $ newIORef 0
+  let fill x = do
+        liftIO $ waitQSem free
+        n <- liftIO $ atomicModifyIORef' used $ \n -> (n + 1, n + 1)
+        liftIO $ writeChan chan x
+        when (almostFull n) $ throwt $ BufferAlmostFull n
+      drain = do
+        x <- readChan chan
+        atomicModifyIORef' used $ \n -> (n - 1, ())
+        signalQSem free
+        return x
+  (push >>= fill >> empty) <|> waitEvents drain
+
 -- | Retrieve the 'EVar' backing the default mailbox for values of type @val@.
 --
 -- The mailbox is identified solely by the type @val@. This is the low-level
