@@ -349,6 +349,7 @@ test-suite generator
         type: exitcode-stdio-1.0
         hs-source-dirs: tests
         main-is: generator.hs
+        other-modules: GeneratorCore
         build-depends:
             base > 4 && < 5,
             transient,
