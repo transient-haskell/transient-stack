@@ -563,8 +563,11 @@ apTransIO mf mx =  do
                          Just r  -> return r
         xparallelUnmarked= do
           after <- gets execMode
-          when (after == Remote && not wasRemote) $ modify $ \s -> s{execMode= Parallel}
-          xparallel `orElse` (modify (\s -> s{execMode= after}) >> empty)
+          let unmarked= after == Remote && not wasRemote
+          when unmarked $ modify $ \s -> s{execMode= Parallel}
+          -- the mark is restored only if it was removed here: the mode that the first term left (e.g. Parallel, after an
+          -- async) is what the node that contains this one looks at
+          xparallel `orElse` (when unmarked (modify $ \s -> s{execMode= after}) >> empty)
 
     r <-  (fparallel `orElse` xparallelUnmarked) `orElse` (restoreflag >> setHash hEnd >> empty)
     restoreflag
