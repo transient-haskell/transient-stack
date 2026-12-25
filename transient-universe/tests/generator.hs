@@ -48,10 +48,11 @@ import Control.Applicative
 import Control.Concurrent
 import Control.Monad
 import Control.Monad.IO.Class
-import Control.Monad.State (modify)
+import Control.Monad.State (State, state, evalState, modify)
 import Data.IORef
 import Data.List (sort, sortOn)
 import System.Environment
+import System.Exit
 import System.IO.Unsafe (unsafePerformIO)
 import System.Random
 
@@ -145,11 +146,11 @@ render (Bin BindOp a b) = render a ++ " >>= \\x -> " ++ render b
 
 ------------------------------------------------------------------ the real thing
 
--- | Microseconds per unit of logical time; environment variable @UNIT@ (default 20000). A larger unit
+-- | Microseconds per unit of logical time; environment variable @UNIT@ (default 60000). A larger unit
 -- tolerates more scheduling jitter.
 {-# NOINLINE unit #-}
 unit :: Int
-unit = unsafePerformIO $ maybe 20000 read <$> lookupEnv "UNIT"
+unit = unsafePerformIO $ maybe 60000 read <$> lookupEnv "UNIT"
 
 -- | @asyncD d x@ = @async (threadDelay (d*unit) >> return x)@; @reactD@ is the same through react.
 compile :: Tree -> String -> TransIO String
@@ -185,25 +186,31 @@ setMode m = transient $ do modify (\s -> s{execMode = m}); return (Just ())
 
 ------------------------------------------------------------------ generation
 
-pickOp :: IO Op
-pickOp = toEnum <$> randomRIO (0, fromEnum (maxBound :: Op))
+-- | The generation is a pure function of a seed: a failing program can be generated again with it.
+type Gen = State StdGen
 
-pickAtom :: IO Atom
+rnd :: (Int, Int) -> Gen Int
+rnd r = state (randomR r)
+
+pickOp :: Gen Op
+pickOp = toEnum <$> rnd (0, fromEnum (maxBound :: Op))
+
+pickAtom :: Gen Atom
 pickAtom = do
-  k <- randomRIO (0, 2 :: Int)
-  d <- randomRIO (1, 6)
+  k <- rnd (0, 2)
+  d <- rnd (1, 6)
   return $ case k of 0 -> Ret; 1 -> Async d; _ -> React d
 
 -- | @genTree depth@: a flat sequence of terms and operators, folded by precedence.
-genTree :: Int -> IO Tree
+genTree :: Int -> Gen Tree
 genTree depth = do
-  n   <- randomRIO (1, 4 :: Int)
+  n   <- rnd (1, 4)
   t0  <- term
   ots <- replicateM (n - 1) $ (,) <$> pickOp <*> term
   return $ fromFlat t0 ots
   where
   term = do
-    g <- randomRIO (0, 2 :: Int)
+    g <- rnd (0, 2)
     if depth > 0 && g == 0 then Group <$> genTree (depth - 1)
                            else Leaf  <$> pickAtom
 
@@ -215,33 +222,52 @@ hasMon (Bin _ a b)     = hasMon a || hasMon b
 
 -- | Programs whose prediction is ambiguous are discarded. @nomon@: no @<>@ at all. @ordered@: also the
 -- programs with two results that arrive at the same time, since their relative order is not determined.
-genWith :: Bool -> Bool -> IO Tree
+genWith :: Bool -> Bool -> Gen Tree
 genWith nomon ordered = do
   t <- genTree 2
   let (evs, _, amb) = eval t 0 "x"
       tied          = ordered && length evs /= length (dedup (map fst evs))
   if not amb && not tied && (not nomon || not (hasMon t)) then return t else genWith nomon ordered
 
+-- | The program of the trial that has this seed.
+programOf :: Bool -> Bool -> Int -> Tree
+programOf nomon ordered seed = evalState (genWith nomon ordered) (mkStdGen seed)
+
 ------------------------------------------------------------------ main
 
--- | @generator N [nomon] [ordered] [serial|parallel]@
+-- | @generator [N] [seed=S] [nomon] [ordered] [serial|parallel]@
+--
+-- The trial @i@ (from 1) runs the program of the seed @S + i@. Every failure prints the command that runs only that
+-- program again. The exit code is the number of programs that failed. The environment variable @UNIT@ sets the
+-- microseconds of a unit of logical time (default 60000).
 main :: IO ()
 main = do
   args <- getArgs
-  let trials  = case args of (a : _) -> read a; _ -> 50 :: Int
+  let trials  = head ([read a | a <- args, all (`elem` "0123456789") a, not (null a)] ++ [50 :: Int])
       nomon   = "nomon" `elem` args
       ordered = "ordered" `elem` args
       mode    = if "serial" `elem` args then Just Serial else if "parallel" `elem` args then Just Parallel else Nothing
+      opts    = unwords [a | a <- args, a `elem` ["nomon", "ordered", "serial", "parallel"]]
+  seed <- case [read (drop 5 a) | a <- args, take 5 a == "seed="] of
+            (s : _) -> return s
+            []      -> randomRIO (0, 1000000 :: Int)
+  putStrLn $ "seed=" ++ show seed ++ "  trials=" ++ show trials ++ "  unit=" ++ show unit ++ "us  " ++ opts
   rs <- keep' $ do
     oks <- forM [1 .. trials] $ \i -> do
-      t <- liftIO $ genWith nomon ordered
-      let (evs, _, _) = eval t 0 "x"
+      let ts          = seed + i
+          t           = programOf nomon ordered ts
+          (evs, _, _) = eval t 0 "x"
           expected    = map snd (sortOn fst evs)
       got <- collect 0 $ maybe (return ()) setMode mode >> compile t "x"
+      -- 'collect' gives the results in the reverse order of arrival
       let ok = if ordered then reverse got == expected else sort got == sort expected
       liftIO $ putStrLn $ (if ok then "ok   " else "FAIL ") ++ show i ++ "  return \"x\" >>= \\x -> " ++ render t
-      unless ok $ liftIO $ putStrLn $ "     expected " ++ show expected ++ "\n     got      " ++ show got
+      unless ok $ liftIO $ putStrLn $
+        "     expected " ++ show expected ++ "\n     got      " ++ show (if ordered then reverse got else sort got) ++
+        "\n     replay:   generator 1 seed=" ++ show (ts - 1) ++ " " ++ opts
       return ok
     return oks
-  let oks = concat rs
-  putStrLn $ unwords ["passed", show (length (filter id oks)), "of", show (length oks)]
+  let oks    = concat rs
+      failed = length (filter not oks)
+  putStrLn $ unwords ["passed", show (length oks - failed), "of", show (length oks), "  seed=" ++ show seed]
+  when (failed > 0) $ exitWith (ExitFailure (min 255 failed))
