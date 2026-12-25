@@ -135,7 +135,8 @@ syncNodes nodes = foldr ((<|>) . (\n -> wormhole n teleport)) empty nodes
 
 -- | A computation in two levels, peer to peer, with no single point of centralisation or of failure. Every peer runs this:
 -- it collects, during @duration@ microseconds, the results of @work@ in the workers that announce themselves to it at
--- runtime, and then 'syncNodes' makes the aggregate of each peer arrive at all the peers known at that moment ('getEqualNodes'): the peers, like the workers, are not known when the program starts.
+-- runtime, and then 'syncNodes' makes the aggregate of each peer arrive at all the peers known at that moment ('getEqualNodes',
+-- without the workers that returned a result): the peers, like the workers, are not known when the program starts.
 --
 -- A worker announces itself to a peer by putting its node in the mailbox @"workers-" ++ show port@ of the peer (the port is
 -- the one of the peer): the workers are not known when the program starts. The collection is a 'collectc': the results are
@@ -147,13 +148,16 @@ syncNodes nodes = foldr ((<|>) . (\n -> wormhole n teleport)) empty nodes
 -- > -- r: the results of the workers of all the peers, in every peer
 federated :: Loggable a => Int -> Cloud a -> Cloud [a]
 federated duration work = do
-  aggregated <- collectc 0 duration $ do
+  -- each result carries the node of its worker, so the log of the collection (and a restart) keeps who they are
+  collected <- collectc 0 duration $ do
     me <- local getMyNode
     worker <- local $ getMailbox' ("workers-" ++ show (nodePort me)) :: Cloud Node
     runAt worker $ do
       r <- work
       job
-      return r
+      return (worker, r)
+  -- 'getEqualNodes' gives all the nodes that are connected, the workers of this peer too: they are not part of the
+  -- synchronisation, since the rest of the program is for the peers
   peers <- onAll getEqualNodes
-  syncNodes peers
-  return aggregated
+  syncNodes [p | p <- peers, p `notElem` map fst collected]
+  return $ map snd collected
