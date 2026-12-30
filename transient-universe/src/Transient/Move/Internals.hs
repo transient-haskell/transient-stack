@@ -188,6 +188,41 @@ tlsHooks =
           sendRaw conn $ BS.pack $ "HTTP/1.0 525 SSL Handshake Failed\r\nContent-Length: 0\nConnection: close\r\n\r\n"
 
 (isTLSIncluded, sendTLSData, recvTLSData, maybeTLSServerHandshake, maybeClientTLSHandshake, tlsClose) = unsafePerformIO $ readIORef tlsHooks
+
+-- | Set by @initTLSMutual@: a node that calls must show a certificate that names it
+{-# NOINLINE mutualTLS #-}
+mutualTLS :: IORef Bool
+mutualTLS = unsafePerformIO $ newIORef False
+
+-- | Whether the node at the other end of the connection can say that it is @host@. Without mutual TLS it is believed
+peerMayBe :: Connection -> String -> IO Bool
+peerMayBe conn host = do
+  mutual <- readIORef mutualTLS
+  if not mutual
+    then return True
+    else do
+      cdata <- readIORef $ connData conn
+      case cdata of
+        Just Self -> return True
+        _ -> readIORef (peerNames conn) >>= maybe (return False) ($ host)
+
+-- | The host of the node at the other end of the current connection, as its certificate proves it. With mutual TLS only:
+-- it gives no result without it, or if the connection is not with a node. It is what a program uses to decide what
+-- each node can ask for:
+--
+-- > host <- local getPeer
+-- > guard $ host == "admin.example.com"
+getPeer :: TransIO String
+getPeer = do
+  conn <- getSData
+  node <- liftIO (readIORef $ remoteNode conn) >>= maybe empty return
+  names <- liftIO (readIORef $ peerNames conn) >>= maybe empty return
+  proved <- liftIO $ names $ nodeHost node
+  guard proved
+  return $ nodeHost node
+
+-- | Whether the connection being opened is with an external HTTPS service instead of a node: mutual TLS is only for nodes
+newtype WebService = WebService Bool
 #endif
 
 -- | Means that this computation will be executed in the current node. the result will be logged
@@ -424,6 +459,7 @@ wormhole node (Cloud comp) =  local $  do
                 setData conn{connData= rself, remoteNode= rnode, calling= True}
                 comp
           else do
+            callerSession my
             (prevprevclos,idconn,r) <-
                  sandboxData (ofType :: ClosToRespond) $
                  sandboxData (ofType :: Connection)    $ do
@@ -443,12 +479,6 @@ wormhole node (Cloud comp) =  local $  do
                   liftIO $ writeIORef (remoteNode conn) $ Just node
                   -- tr("WORMHOLE",node)
                   setData conn {synchronous = maybe False synchronous moldconn, calling = True}
-                  -- a call inside a 'collect' starts at the root of the called node, not at the closure where the previous call
-                  -- left the dialogue (successive calls outside of a collect do continue there: they share the stack of the called
-                  -- node). That closure can be gone by then: the finish of the previous call (see 'notifyCallingNode') arrives when
-                  -- its thread ends, which is concurrent with the calls that follow it (the rounds of successive 'collectc')
-                  incollect <- maybe False isCollect <$> getData
-                  when incollect $ updateLastClosureForConnection (idConn conn) dbClos0
                   prevprevclos <- tryState <|> noExState "teleport"
                   r <- comp
                   delState $ ClosToRespond dbClos0
@@ -468,6 +498,19 @@ wormhole node (Cloud comp) =  local $  do
         -- The remote computation should'nt execute alternative computations afterwards (problemsol 12)
         comp  <|> (modify (\s -> s {execMode = Remote}) >> empty)
 
+
+-- | The closures of a call have the same name and session in the two nodes. The names depend only on the position in the
+-- program, so a node that calls from the session 0 starts the session @host:port~0@: otherwise its closures would be the
+-- same than the ones that it creates when it serves a call of other node at the same point of the program. The called
+-- node adopts the session when the request arrives (see 'receive1').
+callerSession :: Node -> TransIO ()
+callerSession my = do
+  s@(SessionId original) <- getSession
+  when (s == sessionId0 && not isBrowserInstance) $ do
+    -- '-' separates the parts of the key of a closure and of a jump between sessions
+    let host = map (\c -> if c == '-' then '_' else c) (nodeHost my)
+        own  = SessionId $ BC.pack (host <> ":" <> show (nodePort my) <> "~") <> original
+    void $ modifyState' (\pc -> pc {pnewSession = Just own}) (noExState "wormhole")
 
 -- | set synchronous remote invocations 
 -- this is necessary when data is transfered very fast from node to node in a stream non-deterministically
@@ -509,7 +552,37 @@ newSession =  logged $ do
     setSession newSession
     return newSession
    
-genSessionId =  BC.pack <$> replicateM 5 (randomRIO ('a', 'z'))
+-- | A new session id: 8 characters of URL-safe base64. The alphabet has @~@ instead of @-@, which separates the
+-- closure and the session in a key.
+genSessionId :: MonadIO m => m BC.ByteString
+genSessionId = liftIO $ BC.pack <$> replicateM 8 ((alphabet !!) <$> randomRIO (0, 63))
+  where
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_~" :: String
+
+-- | Make the calls that follow idempotent: a call that is sent again (because its caller was restarted, see
+-- 'Transient.Move.Job.job') is not executed again in the called node if it already has it.
+--
+-- > idempotent
+-- > job
+-- > r <- runAt node1 task
+--
+-- It goes before the 'Transient.Move.Job.job': what follows a job is executed again from the job when it is launched, and
+-- it would make a new session. Before it, the session is part of what the job stores, and the call is sent again with
+-- the same one. The session is a new one made of the current one and a random suffix (it is logged). The call carries the closure of origin, whose name has the session, so it is different for each
+-- call even if the data are the same. The called node discards a call whose closure of origin already exists in it: it is
+-- executing it, or it will resume it from its storage. If it did not store anything, the call is executed again.
+--
+-- Without it the session is the same in all the calls and repeated calls are not distinguished: it is what is wanted
+-- when only the last data matters (a temperature every minute).
+idempotent :: Cloud ()
+idempotent = do
+  suffix <- local genSessionId
+  onAll $ do
+    my <- getMyNode
+    callerSession my
+    SessionId s <- getSession
+    let new = SessionId $ BC.takeWhile (/= idempotentMark) s <> BC.cons idempotentMark suffix
+    void $ modifyState' (\pc -> pc {pnewSession = Just new}) (noExState "idempotent")
 
 setSession :: BC.ByteString -> TransIO ()
 setSession s= do
@@ -659,9 +732,10 @@ teleport =  do
 
             -- onFinish $ const $ tr "TELEPORT ONFINISH"
             let msg=  SMore $ ClosureData closRemote sessRemote clos idSession tosend
+            awaited <- awaitAnswer conn prevClosDBRef
             msend conn $ toLazyByteString $ serialize msg
-            -- the computation goes on in the other node, with its own jobs: the job of this one is finished
-            finishJob
+            -- the computation goes on in the other node, with its own jobs
+            if awaited then releaseSentJob else finishJob
             -- setConcurrentClosure idConn 
 
             -- subsequent paquets sent to this remote closure will address this closure directly since it has been created
@@ -677,9 +751,13 @@ teleport =  do
 
 
 -- | A job is finished when a later job is executed ('Transient.Move.Job.job'). When the later job is in another node,
--- the job is finished when the call to that node has been sent without error: if this node is restarted, the
--- call is not repeated. If sending fails, the handler of 'Transient.Move.Job.job' writes the job again, to be retried
--- when the node recovers; so in an applicative the failure of any of its terms keeps the job.
+-- the job is finished when that node answers the call ('confirmJob'): writing it in the socket is not delivering it.
+-- Until then the job is marked as sent to that node ('awaitAnswer'); if the link fails, it is launched again
+-- ('connectionLost'). If sending fails, the handler of 'Transient.Move.Job.job' writes the job again, to be retried when
+-- the node recovers.
+--
+-- With a connection that is not between nodes (a browser, HTTP) no answer is expected: the job is finished when the call
+-- has been sent without error ('finishJob').
 --
 -- The jobs of a 'Transient.Move.Job.jobTask' are not finished by a sending: they are finished when the task is completed.
 finishJob :: TransIO ()
@@ -689,6 +767,58 @@ finishJob = do
     liftIO $ atomically $ delJob j
     releaseJobEndpoint j
     delState j
+
+-- | Mark the job of this computation as sent to the node of the connection from the closure @from@, before sending: the
+-- answer can arrive at any moment after. False if the job is not one that waits for an answer.
+awaitAnswer :: Connection -> DBRef LocalClosure -> TransIO Bool
+awaitAnswer conn from = do
+  mjob <- getData :: TransIO (Maybe Job)
+  cdata <- liftIO $ readIORef $ connData conn
+  mnode <- liftIO $ readIORef $ remoteNode conn
+  let betweenNodes = case cdata of
+        Nothing                -> True    -- closed: 'msend' opens it again
+        Just (Node2Node _ _ _) -> True
+#ifndef BROWSER
+        Just (TLSNode2Node _)  -> True
+#endif
+        _                      -> False
+  case (mjob, mnode) of
+    (Just j, Just node) | betweenNodes && not (jobScoped j) -> do
+      liftIO $ atomically $ do
+        let ref = getDBRef $ keyResource j
+        open <- readDBRef ref
+        forM_ open $ \cur -> writeDBRef ref cur{jobNode= node, jobSent= Just from}
+      return True
+    _ -> return False
+
+-- | The call of a job has been sent: its endpoint is released, but the job stays until the answer arrives
+releaseSentJob :: TransIO ()
+releaseSentJob = do
+  mjob <- getData :: TransIO (Maybe Job)
+  forM_ mjob $ \j -> do
+    releaseJobEndpoint j
+    delState j
+
+#ifndef BROWSER
+-- | The reader of a connection has ended. The connection is marked as closed and the calls sent to that node that have
+-- not been answered may be lost: their jobs are left to be launched again. Nothing else may be writing to that node, so
+-- the connection is tried here: when it is established, the 'Ping' launches them. If it is not, they wait for the 'Ping'
+-- of that node.
+connectionLost :: Connection -> TransIO ()
+connectionLost conn = do
+  mclose conn
+  mnode <- liftIO $ readIORef $ remoteNode conn
+  forM_ mnode $ \node -> do
+    lost <- liftIO $ atomically $ do
+      refs <- jobNode .==. node :: STM [DBRef Job]
+      sent <- forM refs $ \ref -> do
+        mj <- readDBRef ref
+        case mj of
+          Just j | isJust (jobSent j) -> writeDBRef ref j{jobSent= Nothing} >> return True
+          _                           -> return False
+      return $ or sent
+    when lost $ (mconnect node >> return ()) `catcht` \(_ :: SomeException) -> empty
+#endif
 
 -- | The endpoint of a job keeps a listener (see 'Transient.Move.Job.job') that is not needed once the job is finished. While
 -- it is there, the thread of the job is never inactive, so the finish of the call that started it (see 'notifyCallingNode')
@@ -970,7 +1100,14 @@ webSend con bs = localExceptions $ do
 msend :: Connection -> BL.ByteString -> TransIO ()
 #ifndef BROWSER
 
-msend con bs = do
+msend = msendTry True
+
+-- | Send over the connection. If the write fails (the other end is gone), the connection is closed and, when @retry@, it is
+-- opened again ('mconnect': a few attempts) and the send is repeated once. Only if that fails too, it is a 'ConnectionError'
+-- with the node, which is what 'Transient.Move.Job.job' needs to keep the send for when the node recovers (see 'Ping'): the job
+-- takes the first 'ConnectionError' as the failure of the node, so it must not be thrown before trying to recover.
+msendTry :: Bool -> Connection -> BL.ByteString -> TransIO ()
+msendTry retry con bs = do
   c <- liftIO $ readIORef $ connData con
   con' <- case c of
     Nothing -> do
@@ -999,15 +1136,25 @@ msend con bs = do
             TOD time _ <- getClockTime
             return $ Just time
 
-      Just (Node2Node _ sock _) -> liftIO $ do
-        modifyMVar_ blocked $
-          const $ do
+      Just (Node2Node _ sock _) -> do
+        r <- liftIO $ modifyMVar blocked $ \old -> do
             let l = toLazyByteString $ int64Dec $ BS.length bs
-            -- SBSL.send sock $ toLazyByteString $ int64Dec $ BS.length bs
             tr ("NODE2NODE SEND")
-            SBSL.sendAll sock  $ l <> bs
-            TOD time _ <- getClockTime
-            return $ Just time
+            w <- (Right <$> SBSL.sendAll sock (l <> bs)) `catch` \(e :: IOException) -> return (Left e)
+            case w of
+              Left (e :: IOException) -> do
+                writeIORef (connData con') Nothing
+                NS.close sock `catch` \(_ :: IOException) -> return ()
+                return (old, Just e)
+              Right () -> do
+                TOD time _ <- getClockTime
+                return (Just time, Nothing)
+        case r of
+          Nothing -> return ()
+          Just _ | retry -> msendTry False con' bs
+          Just e -> do
+            mnode <- liftIO $ readIORef $ remoteNode con'
+            liftIO $ throwIO $ ConnectionError (show e) $ fromMaybe (error "msend: connection without node") mnode
 
       -- Just (HTTP2Node {})  -> webSend con bs
       -- Just (HTTPS2Node {}) -> webSend con bs
@@ -1029,7 +1176,7 @@ msend con bs = do
       Just (HTTPS2Node ctx) -> liftIO $ modifyMVar_ blocked (const $ do
             tr "HTTPS2NODE SEND"
             open <- Set.member (idConn con') <$> readIORef responses
-            when open $ sendTLSData ctx $ bs -- <> "\r\n"
+            when open $ writeHead (idConn con') >> sendTLSData ctx bs -- <> "\r\n"
             TOD time _ <- getClockTime
             return $ Just time)
       Just (Node2Web sconn) -> do
@@ -1281,6 +1428,7 @@ mconnect1 (node@(Node host port _ services)) = do
      -}
 
   let types = mapMaybe (lookupService "type") services -- need to look in all services
+  setData $ WebService $ "HTTPS" `elem` types
   needTLS <-
     if "HTTP" `elem` types
       then return False
@@ -1366,14 +1514,18 @@ mconnect1 (node@(Node host port _ services)) = do
       c@Connection {myNode = my, connData = rcdata} <- getSData <|> defConnection
       -- tr "BEFORE HANDSHAKE"
 
-      sock <- liftIO $ connectTo' size host $ show port
+      -- every path that connects (plain, websockets) fails with a 'ConnectionError' with the node: this is what lets
+      -- 'Transient.Move.Job.job' link the failed send to the node and relaunch it when the node recovers
+      sock <- liftIO $ connectTo' size host (show port) `catch` \(e :: IOException) -> throwIO $ ConnectionError (show e) node
       let cdata = Node2Node undefined sock (error "addr: outgoing connection")
       cdata' <- liftIO $ readIORef rcdata
 
-      --input <-  liftIO $ SBSL.getContents sock
-      -- let pcontext= ParseContext (do mclose c; return SDone) input (unsafePerformIO $ newIORef False)
-
-      pcontext <- makeParseContextFromStream $ SBSL.recv sock 4096
+      -- the stream ends when the other end closes the connection, as the one of an incoming connection does (see
+      -- 'listenNew'). 'makeParseContextFromStream' can not be used with 'recv': at the end 'recv' returns empty at once, and
+      -- it would ask again for ever (a busy loop of the reader)
+      input <- liftIO $ SBSL.getContents sock
+      done <- liftIO $ newIORef False
+      let pcontext = ParseContext (return SDone) input done
 
       conn' <-
         if isNothing cdata' -- lost connection, reconnect
@@ -1438,7 +1590,7 @@ mconnect1 (node@(Node host port _ services)) = do
               error $ show (headers, body) --  decode the body and print
           when (isTLSIncluded && needTLS) $ do
             Just (Node2Node {socket = sock}) <- liftIO $ readIORef $ connData conn
-            maybeClientTLSHandshake h sock mempty
+            maybeClientTLSHandshake host sock mempty
 
       -- tr "after connectsocktls"
       conn <- getSData <|> error "mconnect: no connection data"
@@ -1608,6 +1760,12 @@ mconnect node' = exclusiveCon $ do
           watchConnection conn node
 #endif
         _ -> watchConnection conn node
+      -- the connection is established: the node is alive. The jobs of this node waiting for it (a send that failed while
+      -- the link was down) can be launched. A local mailbox write: no network traffic ('commJobs' consumes it). Not for
+      -- the connection of the node with itself: it would launch again jobs that are running
+      case cd of
+        Just Self -> return ()
+        _         -> putMailbox (Ping node)
       -- tr "before mconnect2 return"
       return conn
 #ifndef BROWSER   
@@ -1652,13 +1810,21 @@ mconnect node' = exclusiveCon $ do
 #ifndef BROWSER
 
 
+-- | Number of times that a connection is tried before giving up (see 'connectTo'')
+connectAttempts :: Int
+connectAttempts = 3
+
 -- | Open a TCP socket to @host@:@port@ with the given receive buffer size.
 connectTo' :: Int -> NS.HostName -> NS.ServiceName -> IO NS.Socket
 connectTo' bufSize host port = do
   -- tr ("HOSTPORT", host, port)
   addrs <- resolve
-  tryAll addrs
+  attempt connectAttempts addrs
   where
+    -- a few attempts, with a pause, and then the exception: the caller makes a 'ConnectionError' of it. Not for ever.
+    attempt :: Int -> [NS.AddrInfo] -> IO NS.Socket
+    attempt n addrs = tryAll addrs `catch` \(e :: IOException) ->
+      if n > 1 then do threadDelay 200000; attempt (n - 1) addrs else throwIO e
     resolve = do
       let hints = NS.defaultHints {NS.addrSocketType = NS.Stream}
       NS.getAddrInfo (Just hints) (Just host) (Just port)
@@ -1710,6 +1876,7 @@ defConnection = do
     z <- newIORef M.empty
     noconn <- newIORef Nothing
     np <- newIORef noParseContext
+    peer <- newIORef Nothing
     -- whls <- newIORef []
     return $
       Connection
@@ -1723,6 +1890,7 @@ defConnection = do
         False
         False
         z
+        peer
 
 #ifndef BROWSER
 
@@ -1770,6 +1938,8 @@ listen node@(Node _ port _ _) =  do
   --   empty
 
   liftIO $ modifyMVar_ (fromJust $ connection node') $ const $ return [conn]
+  -- the jobs are looked for by the node they wait for and by the closure that sent their call
+  liftIO $ index jobNode >> index jobSent
 
   addNodes [node']
   setRState (JobGroup M.empty) --used by resetRemote
@@ -1848,9 +2018,10 @@ listenNew port conn' = do
   chs <- liftIO $ newIORef M.empty
 
   noNode <- liftIO $ newIORef Nothing
+  noPeer <- liftIO $ newIORef Nothing
   id1 <- genPersistId
   tr ("idConn-->", id1)
-  let conn = conn' {idConn = fromIntegral id1, closChildren = chs, remoteNode = noNode {-,localClosures=cls-}}
+  let conn = conn' {idConn = fromIntegral id1, closChildren = chs, remoteNode = noNode, peerNames = noPeer {-,localClosures=cls-}}
 
   input <- liftIO $ SBSL.getContents sock
   -- tr "INPUT"
@@ -1896,7 +2067,10 @@ listenNew port conn' = do
 
       myCookie <- liftIO $ readIORef rcookie
       tr (myCookie,hisCookie)
-      if BS.toStrict myCookie /= hisCookie
+      named <- liftIO $ peerMayBe conn host
+      liftIO $ unless named $ hPutStrLn stderr $
+        "connection refused: " ++ host ++ ":" ++ show port ++ " showed no certificate for that host"
+      if BS.toStrict myCookie /= hisCookie || not named
         then do
           sendRaw conn "NOK"
           mclose conn
@@ -1907,12 +2081,15 @@ listenNew port conn' = do
           -- only a node that knows the cookie is added to the nodes
           tr ("ADDED NODE", remNode)
           addNodes [remNode]
+          -- the node that connects is alive: launch the jobs of this node waiting for it. A local mailbox write, not a
+          -- remote announcement (announcing on every incoming connection would ping-pong forever)
+          putMailbox (Ping remNode)
           tr ("listenNew REMOTE NODE", unsafePerformIO $ readIORef $ remoteNode conn, idConn conn )
 
           -- when the other node closes the connection (it fell), the reader finishes: the connection is marked as
           -- closed, so that the next 'msend' reconnects instead of writing to a dead socket, where the write succeeds
           -- and the message is lost
-          mread conn <|> (mclose conn >> empty)
+          mread conn <|> (connectionLost conn >> empty)
     _ -> do
       -- it is a HTTP request
       -- processMessage the current request in his own thread and then (<|>) any other request that arrive in the same connection
@@ -1923,7 +2100,12 @@ listenNew port conn' = do
       -- the original thread reads the following requests of the connection, each one in its own thread. When it has
       -- ended (the client closed its side) and no request is left, the connection is closed: no request will use it
       onFinish' False $ const $ getSData >>= mclose
-      httpHeaders@(HTTPHeaders (first@(method,uri, vers)) headers) <- cutBody firstLine headers  <|>   (parMany  cutHTTPRequest)
+      -- a WebSocket upgrade is the last HTTP request of the connection: from then on the socket is read by the WebSocket
+      -- reader only. Reading further requests here would take some of its frames, which would be lost without any error
+      httpHeaders@(HTTPHeaders (first@(method,uri, vers)) headers) <-
+        if isWebSocketsReq headers
+          then cutBody firstLine headers
+          else cutBody firstLine headers <|> parMany cutHTTPRequest
       tr ("NEW REQUEST",httpHeaders)
       setState httpHeaders
       
@@ -2097,7 +2279,9 @@ listenNew port conn' = do
 
               -- the headers are left open (without the blank line that ends them) so that the cookies that the program sets
               -- go inside them: the first thing sent that is not a header (or 'closeHeaders') ends them
-              liftIO $ SBSL.sendAll sock $ "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n"
+              -- the status line and the fixed headers are written with the first byte of the response: until then the program can
+              -- change the status ('Transient.Move.Web.setStatus')
+              liftIO $ atomicModifyIORef' pendingHeads $ \m -> (M.insert (idConn conn) (200, sock) m, ())
               liftIO $ atomicModifyIORef' openHeaders $ \hs -> (Set.insert (idConn conn) hs, ())
               -- the response is open until the computation that serves the request ends it (see 'Transient.Move.Web.endWithResponse')
               liftIO $ atomicModifyIORef' responses $ \m -> (Set.insert (idConn conn) m, ())
@@ -2262,6 +2446,19 @@ closeHeaders con= do
 responses :: IORef (Set.Set Int)
 responses= unsafePerformIO $ newIORef Set.empty
 
+-- | The connections whose response is not ended when there is no thread to run: the ones of a stream ('mstream') and
+-- the ones that wait for the computation that goes on with them ('Transient.Move.Job.collectc').
+{-# NOINLINE keptResponses #-}
+keptResponses :: IORef (Set.Set Int)
+keptResponses= unsafePerformIO $ newIORef Set.empty
+
+-- | End the response of the request when the computation that serves it has no thread to run. A thread that only waits for
+-- an event (the next 'minput', for example) does not count. A kept response is ended by who keeps it.
+endWithResponse :: Connection -> TransIO ()
+endWithResponse conn= onWaitThreads $ const $ do
+  kept <- liftIO $ Set.member (idConn conn) <$> readIORef keptResponses
+  when (not kept) $ endResponse conn
+
 -- | End the response of the connection, if it is open: the headers, if they are still open, and the last
 -- chunk. The connection stays open for the next request, unless the client asked to close it.
 endResponse :: Connection -> TransIO ()
@@ -2276,7 +2473,7 @@ endResponse conn= do
           closeHeadersUnless False cid sock
           SBSL.sendAll sock endChunk
           return $ vers == http10 || lookup "Connection" headers == Just "close"
-        Just (HTTPS2Node ctx) -> sendTLSData ctx endChunk >> return False
+        Just (HTTPS2Node ctx) -> writeHead cid >> sendTLSData ctx endChunk >> return False
         _ -> return False)
       `catch` \(_ :: IOException) -> return True
     return (time, close)
@@ -2285,8 +2482,32 @@ endResponse conn= do
 -- | If the headers of the response are open and the data to send is not a header (@isHeader@), ends them.
 closeHeadersUnless :: Bool -> Int -> NS.Socket -> IO ()
 closeHeadersUnless isHeader cid sock= do
+  writeHead cid
   wasOpen <- atomicModifyIORef' openHeaders $ \hs -> (if isHeader then hs else Set.delete cid hs, Set.member cid hs)
   when (wasOpen && not isHeader) $ SBSL.sendAll sock "\r\n"
+
+-- | The responses whose status line is not written yet, with their status and the socket of the client.
+{-# NOINLINE pendingHeads #-}
+pendingHeads :: IORef (M.Map Int (Int, NS.Socket))
+pendingHeads= unsafePerformIO $ newIORef M.empty
+
+-- | Writes the status line and the fixed headers of the response of the connection, if they are not written yet.
+-- Everything that is written to a response goes after them. A stream writes them when it starts ('Transient.Move.Web.mstream'),
+-- so that the client does not wait for its first message to know that the response has begun.
+writeHead :: Int -> IO ()
+writeHead cid= do
+  pending <- atomicModifyIORef' pendingHeads $ \m -> (M.delete cid m, M.lookup cid m)
+  forM_ pending $ \(status, sock) -> SBSL.sendAll sock $ BS.pack $
+    "HTTP/1.1 " <> show status <> " " <> reasonOf status <> "\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n"
+  where
+  reasonOf st= case st of
+    200 -> "OK"; 201 -> "Created"; 202 -> "Accepted"; 204 -> "No Content"; 400 -> "Bad Request"; 401 -> "Unauthorized"
+    403 -> "Forbidden"; 404 -> "Not Found"; 409 -> "Conflict"; 429 -> "Too Many Requests"; 500 -> "Internal Server Error"
+    _   -> "Status"
+
+-- | Changes the status of the response of the connection. It counts until the first byte of the response is written.
+setResponseStatus :: Int -> Int -> IO ()
+setResponseStatus cid status= atomicModifyIORef' pendingHeads $ \m -> (M.adjust (\(_, sock) -> (status, sock)) cid m, ())
 
 header200Chunked= BS.pack "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n"
 
@@ -2338,7 +2559,13 @@ listenResponses = do
   --          liftIO $ modifyMVar_ localClosures $ const $ return M.empty
   --          empty
 
-  mread conn
+  -- when the other node closes the connection (it fell), the reader finishes: the connection is marked as closed, so
+  -- that the next 'msend' reconnects (see 'listen')
+#ifndef BROWSER
+  mread conn <|> (connectionLost conn >> empty)
+#else
+  mread conn <|> (mclose conn >> empty)
+#endif
 
 
 -- | if there is a remote job  identified by th string identifier, it stop that job, and set the
@@ -2569,7 +2796,7 @@ servePage (method, uri, headers :: NWS.Headers) = do
           -- el mismo httpnode, permitiendo que addNodes mergee conexiones.
           stateHdr <- case lookup "Cookie" headers of
             Just cs | "state=" `BC.isInfixOf` cs -> return mempty
-            _ -> do sid <- liftIO $ BC.pack <$> replicateM 5 (randomRIO ('a', 'z'))
+            _ -> do sid <- genSessionId
                     return $ BS.pack $ "Set-Cookie: state=" <> BC.unpack sid <> "\r\n"
           sendRawRecover conn $
               "HTTP/1.0 200 OK\r\nContent-Type: " <> BL.fromStrict mime <> "\r\nConnection: close\r\nContent-Length: "
@@ -2866,73 +3093,45 @@ setConnectionIn node = do
 -- | Reconcile the list of nodes in the cluster using a remote node already
 -- part of the cluster. Reconciliation end up in each node in the cluster
 -- having  the same list of nodes.
+--
+-- The remote node only adds the nodes of the caller and returns its own list. The caller then gives the union of both
+-- to every node of both clusters, so all the calls are of a single hop.
 connect' :: Node -> Cloud ()
 connect' remotenode = loggedc $ do
   nodes <- local getNodes
   localIO $ putStr "connecting to: " >> print remotenode
 
-  newNodes <- runAt remotenode $ interchange nodes
+  theirNodes <- runAt remotenode $ interchange nodes
 
-  --return ()                                                              !> "interchange finish"
+  let remote : rest = theirNodes
+      others = [n | n <- rest \\ nodes, take 1 (nodeServices n) == take 1 (nodeServices remote)]
+      allNodes = nub $ remotenode : rest ++ nodes
 
-  -- add the new  nodes to the local nodes in all the nodes connected previously
-
-  let toAdd = remotenode : Prelude.tail newNodes
-  foldNodes' nodes (<>) mempty $
-    local $ do
-      liftIO $ putStr "New nodes: " >> print toAdd -- !> "NEWNODES"
-      addNodes toAdd
+  foldNodes' (nodes ++ others) (<>) mempty . local $ addNodes allNodes
   where
-    -- receive new nodes and send their own
-    interchange nodes =
-      do
-        newNodes <- local $ do
-          conn@Connection {remoteNode = rnode} <-
-            getSData
-              <|> error ("connect': need to be connected to a node: use wormhole/connect/listen")
+    -- receive the nodes of the caller and send our own
+    interchange nodes = local $ do
+      conn@Connection {remoteNode = rnode} <-
+        getSData
+          <|> error ("connect': need to be connected to a node: use wormhole/connect/listen")
 
-          -- if is a websockets node, add only this node
-          -- let newNodes = case  cdata of
-          --                  Node2Web _ -> [(head nodes){nodeServices=[("relay",show remotenode)]}]
-          --                  _ ->  nodes
+      callingNode <- fixNode $ Prelude.head nodes
+      named <- liftIO $ peerMayBe conn $ nodeHost callingNode
+      guard named
+      liftIO $ writeIORef rnode $ Just callingNode
+      liftIO $ modifyMVar_ (fromJust $ connection callingNode) $ const $ return [conn]
 
-          let newNodes = nodes -- map (\n -> n{nodeServices= nodeServices n ++ [("relay",show (remotenode,n))]}) nodes
-          callingNode <- fixNode $ Prelude.head newNodes
+      liftIO $ putStr "New nodes: " >> print nodes
+      -- add before reading: of two nodes that connect at the same time, the second one sees the first
+      addNodes nodes
 
-          liftIO $ writeIORef rnode $ Just callingNode
-
-          liftIO $ modifyMVar_ (fromJust $ connection callingNode) $ const $ return [conn]
-
-          -- onException $ \(e :: SomeException) -> do
-          --      liftIO $ putStr "connect:" >> print e
-          --      liftIO $ putStrLn "removing node: " >> print callingNode
-          --     --  topState >>= showThreads
-          --      nodes <- getNodes
-          --      setNodes $ nodes \\ [callingNode]
-
-          return newNodes
-
-        oldNodes <- local $ getNodes
-
-        foldNodes (<>) mempty . local $ do
-          liftIO $ putStrLn "New nodes: " >> print newNodes
-
-          addNodes newNodes
-
-        localIO $
-          atomically $ do
-            -- set the first node (local node) as is called from outside
-            --                     tr "HOST2 set"
-            nodes <- readTVar nodeList
-            let nodes' =
-                  (Prelude.head nodes)
-                    { nodeHost = nodeHost remotenode,
-                      nodePort = nodePort remotenode
-                    } :
-                  Prelude.tail nodes
-            writeTVar nodeList nodes'
-
-        return oldNodes
+      liftIO $ atomically $ do
+        -- set the first node (local node) as is called from outside
+        known <- readTVar nodeList
+        let self = Prelude.head known
+            nodes' = self {nodeHost = nodeHost remotenode, nodePort = nodePort remotenode} : Prelude.tail known
+        writeTVar nodeList nodes'
+        return nodes'
 #else
 connect _ _= empty
 connect' _ = empty

@@ -145,13 +145,14 @@ hashStep :: Int -> Int -> Int
 -- (it is of 32 bits in the wasm backend, where the product overflows).
 hashStep h c = fromIntegral ((fromIntegral h * 31 + fromIntegral c) `mod` (2147483647 :: Int64))
 
-hashExec, hashDone, hashWait, hashApp, hashTerm, hashNode :: Int
+hashExec, hashDone, hashWait, hashApp, hashTerm, hashNode, hashAlt :: Int
 hashExec= 1
 hashDone= 2
 hashWait= 3
 hashApp= 4
 hashNode= 6   -- entering a node of an applicative: nested nodes start at different points of the path
 hashTerm= 5   -- the first term of an applicative, whatever its steps: it can not coincide with the path inside the term
+hashAlt= 7    -- an alternative taken after a first alternative left pending inside a term of an applicative: its path can not coincide with the one of the second term, that starts at the hash of the end of the first
 
 -- | TranShip describes the context of a TransientIO computation:
 data TranShip = forall a b. TranShip
@@ -466,7 +467,7 @@ apTransIO mf mx =  do
             Nothing      -> empty
             Just (f, ld, _) -> do join ld rd; return $ f x
 
-    r <-  (fparallel <|> xparallel) <|> (restoreflag >> setHash hEnd >> empty)
+    r <-  (fparallel <|> xparallel) <|> (restoreflag >> setHash (hashStep hEnd hashWait) >> empty)
     restoreflag
     return r
 

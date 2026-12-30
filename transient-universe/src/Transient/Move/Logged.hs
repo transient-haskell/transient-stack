@@ -114,6 +114,11 @@ receive1 ::  Bool -> LocalClosure -> TransIO ()
 -- the first parameter is True when the endpoint is the one of a teleport (it has no name): only then the session of the
 -- responses is adopted. The named endpoints (minput) keep the session
 receive1  isTeleport lc = do
+  -- a request of another node arrives at the root closure, from the network or from the storage (a job that is launched
+  -- again): the execution goes on in the session of the caller (see 'Transient.Move.Internals.callerSession'). The web
+  -- sessions are not adopted
+  let adoptSession s2@(SessionId s) = when (localClos lc == closureId0 && '~' `BSS.elem` s) $
+        void $ modifyState' (\pc -> pc {pnewSession = Just s2}) (noExState "receive1")
   guard (isJust  $ localEvar lc) <|> error "receive: No EVar"
   conn <- tryState
 
@@ -159,11 +164,12 @@ receive1  isTeleport lc = do
                                            map  $ mfData st }
       
       setData conn'{calling= calling conn}
+      adoptSession s2
 
       -- a closure within an applicative term can not be the last one: the other term would not be resolved there
       when isfromremote $ do
         pc@PrevClos{isApplicativ= app} <- getData `onNothing` noExState "receive1"
-        when (not app) $ setLastClosureForConnection (idConn conn)  (getDBRef (kLocalClos s2 closr))
+        when (not app) $ setLastClosureForConnection (idConn conn')  (getDBRef (kLocalClos s2 closr))
         -- the endpoints that follow are created in the session of the remote closure that answered: the names of the
         -- endpoints are the same in all the nodes, and so must be their sessions
         -- the first endpoint of a call (the calling node, not in recover) receives the responses of the third: the
@@ -186,7 +192,7 @@ receive1  isTeleport lc = do
       -- a closure within an applicative term can not be the last one: the other term would not be resolved there
       when isfromremote $ do
         pc@PrevClos{isApplicativ= app} <- getData `onNothing` noExState "receive1"
-        when (not app) $ setLastClosureForConnection (idConn conn)  (getDBRef (kLocalClos s2 closr))
+        when (not app) $ setLastClosureForConnection (idConn conn')  (getDBRef (kLocalClos s2 closr))
         -- the endpoints that follow are created in the session of the remote closure that answered: the names of the
         -- endpoints are the same in all the nodes, and so must be their sessions
         -- the first endpoint of a call (the calling node, not in recover) receives the responses of the third: the
@@ -196,6 +202,7 @@ receive1  isTeleport lc = do
 
 
       setData conn'{calling= calling conn}
+      adoptSession s2
       setLog (idConn conn') logs s2 closr
 
 
@@ -423,7 +430,7 @@ endpoint1 pin onSubscribe maybeName = do
                   -- its step must be applied here, or the alternative would get the name of the endpoint that is skipped
                   app <- gets isApplicative
                   void $ modifyLog (\l -> l {recover = True, partLog=mempty,restLog= tail restLog
-                                              ,hashClosure= if app then hashStep hash hashTerm else hashStep (hashStep hash hashExec) hashWait})
+                                              ,hashClosure= if app then hashStep (hashStep hash hashTerm) hashAlt else hashStep (hashStep hash hashExec) hashWait})
                   
                 else do
                   tr "set the log for alternative computation"
@@ -564,7 +571,8 @@ logged' compact mx =  sandboxDataCond handle $ do
 
           -- nested logged statements within mx are not applicative terms
           r <- sandboxApp (do modify (\s -> s{isApplicative= False})
-                              if not $ BS.null rest then recoverIt else  mx)
+                              -- a failure from here on is thrown with the log of this point, so it can be replayed
+                              if not $ BS.null rest then recoverIt else  throwtOnException >> mx)
                <|> addWait initialLog app
 
           rest <- giveParseString
@@ -608,7 +616,7 @@ logged' compact mx =  sandboxDataCond handle $ do
               waitMark= wait
               -- in an applicative the first term counts as one step whatever it is resolved or not ('apTransIO'): same
               -- hash as the path with its value, so that endpoint names do not depend on whether it was resolved
-              waitHash finalLog= if app then hashStep (hashClosure initialLog) hashTerm
+              waitHash finalLog= if app then hashStep (hashStep (hashClosure initialLog) hashTerm) hashAlt
                                         else hashStep (hashClosure finalLog) hashWait
           tr ("finish logged stmt of type",typeOf logit, "with empty")
           prevc <- getData `onNothing` noExState "logged"
@@ -642,7 +650,7 @@ logged' compact mx =  sandboxDataCond handle $ do
         case  (BS.unpack h,t) of
           ("e/",r) -> do
             setParseString r
-            mx
+            throwtOnException >> mx
 
           ("w/",r) -> do
             setParseString r
@@ -714,7 +722,13 @@ processMessage :: SessionId -> ClosureId -> SessionId -> ClosureId -> Either Clo
 processMessage s1@(SessionId ss1) closl s2 closr mlog deleteClosure = do
   conn <- getData `onNothing` error "Listen: myNode not set, use initNode"
   tr ("processMessage REMOTE NODE", unsafePerformIO $ readIORef $ remoteNode conn, idConn conn)
-  
+
+  -- a call of an idempotent session (see 'Transient.Move.Internals.idempotent') that starts here: if the closure with the
+  -- name of its origin exists, the call has already arrived, and it is being executed or it will be resumed
+  repeated <- if closl == closureId0 && isIdempotent s2
+    then liftIO $ isJust <$> atomically (readDBRef (getDBRef (kLocalClos s2 closr) :: DBRef LocalClosure))
+    else return False
+
   case BSS.head ss1 of
       '#' -> do  -- is a jump
         let (sx,sx')= BSS.span(/= '-') ss1
@@ -741,7 +755,10 @@ processMessage s1@(SessionId ss1) closl s2 closr mlog deleteClosure = do
           mcont <- liftIO $ atomically $ readDBRef (getDBRef (kLocalClos s1 closl) :: DBRef LocalClosure)
           forM_ (mcont >>= localCont) $ liftIO . killChildren
           return Nothing
+        | repeated -> return Nothing
         | otherwise -> do
+          -- the other node answers: the job that sent from this closure is done
+          liftIO $ atomically $ confirmJob (getDBRef (kLocalClos s1 closl) :: DBRef LocalClosure)
 
           mcont <- liftIO $ atomically $
               readDBRef (getDBRef (kLocalClos s1 closl) :: DBRef LocalClosure)
@@ -830,7 +847,8 @@ sendToClosure logs s2 closr map deleteClosure clos@LocalClosure{localEvar = mev}
 
 -- | Retrieve the accumulated log and the live closure for (@idSession@, @clos@).
 -- Walks the prevClos chain until a closure with a live continuation is found,
--- prepending each closure's stored fragment to the log.
+-- prepending each closure's stored fragment to the log. Live means with a subscription: a closure that has released it
+-- (the endpoint of a job whose call has been sent) keeps its continuation but can not receive the log.
 -- Blocks on the closure's 'MVar' to serialise concurrent recoveries.
 getClosureLog :: MonadIO m => SessionId -> ClosureId -> m ([FragmentType], LocalClosure)
 getClosureLog (SessionId "0") (ClosureId "0") = do
@@ -842,7 +860,7 @@ getClosureLog idSession clos = do
   closReg <- liftIO $ atomically (readDBRef dbref)  `onNothing` error ("closure not found in DB:" <> show (idSession, clos))
 -- liftIO $ takeMVar (localMvar closReg) -- avoid being recovered by different threads
 -- closReg <- liftIO $ atomically $ readDBRef dbref  `onNothing` error ("closure not found in DB:" <> show (idSession, clos))
-  case localCont closReg of
+  case localEvar closReg >> localCont closReg of
     Nothing -> do
       prev <- liftIO $ atomically $ readDBRef (prevClos closReg) `onNothing` error "prevClos not found"
       (prevLog, clos) <- getClosureLog (localSession prev) (localClos prev)

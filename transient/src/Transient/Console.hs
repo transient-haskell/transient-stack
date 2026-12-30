@@ -10,7 +10,7 @@
 
 
 module Transient.Console(keep, keep', exit,exitLeft,keepCollect,option, option1, input, input', inputf, inputNav,Navigation(..),
-inputfm, inputParse, processLine,delListener,rprompt,thereIsArgPath,lockOut) where
+inputfm, inputParse, processLine,delListener,rprompt,thereIsArgPath,lockOut,FailureKey(..),failuresFile) where
 
 import Control.Applicative
 import Control.Concurrent
@@ -38,6 +38,7 @@ import Data.String
 import qualified Data.Vector as V
 import qualified Data.Map as M
 import Data.Functor
+import Data.Time.Clock (getCurrentTime)
 
 import qualified Data.TCache.DefaultPersistence as TC
 import qualified Data.TCache.Defs  as TC
@@ -515,6 +516,15 @@ processLine line' = liftIO $ do
 --
 -- >  foo  -p  ps/end
 
+-- | The file where 'keep' records the exceptions, one per line: time, key, text. It is not erased when the program
+-- starts, so the exceptions of the previous executions can be seen and, if they have a key, run again.
+failuresFile :: FilePath
+failuresFile = "trans.log"
+
+-- | Set it in the state of a thread that fails to tell 'keep' the key of the closure that stores its failure (see
+-- @storeFailure@ in Transient.Move.Utils): it is written with the exception.
+newtype FailureKey = FailureKey String
+
 keep :: Typeable a => TransIO a -> IO (Either String a)
 keep mx = do
   -- line buffering also when stdout is a pipe or a file: the monitor reads the output of the programs it launches line by line
@@ -524,23 +534,19 @@ keep mx = do
   -- void $ 
     -- forkIO $ do
   do
-      let logFile = "trans.log"
-
       void $
         runTransient1 $ do
-#ifdef BROWSER
-          let hLogFile = stderr
-#else
-          liftIO $ removeFile logFile `catch` \(e :: IOError) -> return ()
-          hLogFile <- liftIO $ openFile  logFile AppendMode
-#endif
 
           onException $ \(e :: SomeException) -> do
+                FailureKey key <- getData `onNothing` return (FailureKey "-")
                 liftIO $ do
                   th <- myThreadId
                   lockOut $ putStrLn $ "\x1b[31mERROR:\x1b[0m " <> show e   
                   showAllThreads
-                  lockOut $ hPrint hLogFile e  -- `catch` \(e:: IOError) -> exc
+                  t <- getCurrentTime
+                  -- one line per exception: time, the key of its replay closure ("-" if it has none), and the text
+                  -- opened for each line: a file open for writing can not be read (by 'failures') in the same process
+                  lockOut $ appendFile failuresFile (show t <> "\t" <> key <> "\t" <> unwords (lines $ show e) <> "\n")
                 -- log <- getLog
                 -- tttr  log
                 empty
@@ -588,7 +594,7 @@ keep mx = do
                   empty
                 <|> do
                   option "errs" "show exceptions log"
-                  c <- liftIO $ readFile logFile `catch` \(e :: IOError) -> return ""
+                  c <- liftIO $ readFile failuresFile `catch` \(e :: IOError) -> return ""
                   liftIO . putStrLn $ if null c then "no errors logged" else c
                   empty
 

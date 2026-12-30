@@ -90,7 +90,6 @@ mclustered :: (Monoid a, Loggable a) => Cloud a -> Cloud a
 mclustered proc = foldNodes (<>) mempty proc
 
 
-
 -- | crawl the nodes executing the same action in each node and accumulate the results using a binary operator
 foldNet :: Loggable a => (Cloud a -> Cloud a -> Cloud a) -> Cloud a -> Cloud a -> Cloud a
 foldNet op init action = atServer $ do
@@ -126,17 +125,18 @@ exploreNetUntil = foldNet (<|>) empty
 -- | @syncNodes nodes@ makes the rest of the program go on in every node of the list, each one with the execution stack that led
 -- to this point: it is a @'wormhole' node 'teleport'@ to each node, joined with '<|>'. What each node had at this point (for
 -- example the results of a stream of its own) is seen, in every node, as one more item of a stream. A 'teleport' to the
--- own node is transparent, so the list can include the local node.
+-- own node is transparent, so the list can include the local node. With no nodes the program does not go on anywhere.
 --
 -- > x <- local $ choose [myItems]
 -- > syncNodes peers
 -- > -- from here on, in each node, for the items of all the nodes
 syncNodes :: [Node] -> Cloud ()
-syncNodes nodes = foldr1 (<|>) $ map (\n -> wormhole n teleport) nodes
+syncNodes nodes = foldr ((<|>) . (\n -> wormhole n teleport)) empty nodes
 
 -- | A computation in two levels, peer to peer, with no single point of centralisation or of failure. Every peer runs this:
 -- it collects, during @duration@ microseconds, the results of @work@ in the workers that announce themselves to it at
--- runtime, and then 'syncNodes' makes the aggregate of each peer arrive at all the peers.
+-- runtime, and then 'syncNodes' makes the aggregate of each peer arrive at all the peers known at that moment ('getEqualNodes',
+-- without the workers that returned a result): the peers, like the workers, are not known when the program starts.
 --
 -- A worker announces itself to a peer by putting its node in the mailbox @"workers-" ++ show port@ of the peer (the port is
 -- the one of the peer): the workers are not known when the program starts. The collection is a 'collectc': the results are
@@ -144,16 +144,20 @@ syncNodes nodes = foldr1 (<|>) $ map (\n -> wormhole n teleport) nodes
 --
 -- The workers run the same program: it is the one that decides, in each node, what is a peer and what is a worker.
 --
--- > r <- federated peers 60000000 (local $ getMyNode >>= return . nodePort)
+-- > r <- federated 60000000 (local $ getMyNode >>= return . nodePort)
 -- > -- r: the results of the workers of all the peers, in every peer
-federated :: Loggable a => [Node] -> Int -> Cloud a -> Cloud [a]
-federated peers duration work = do
-  aggregated <- collectc 0 duration $ do
+federated :: Loggable a => Int -> Cloud a -> Cloud [a]
+federated duration work = do
+  -- each result carries the node of its worker, so the log of the collection (and a restart) keeps who they are
+  collected <- collectc 0 duration $ do
     me <- local getMyNode
     worker <- local $ getMailbox' ("workers-" ++ show (nodePort me)) :: Cloud Node
     runAt worker $ do
       r <- work
       job
-      return r
-  syncNodes peers
-  return aggregated
+      return (worker, r)
+  -- 'getEqualNodes' gives all the nodes that are connected, the workers of this peer too: they are not part of the
+  -- synchronisation, since the rest of the program is for the peers
+  peers <- onAll getEqualNodes
+  syncNodes [p | p <- peers, p `notElem` map fst collected]
+  return $ map snd collected

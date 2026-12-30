@@ -1795,6 +1795,9 @@ collectSignal saveOnSignal  number time proc'= localBack (Finish "") $ do
                 
                 forward (Finish "");
 
+                -- -- what follows the collect is not inside it
+                -- delRState (EndCollect False)
+
                 anyThreads abduce -- hang from the parent of the finish thread, inherit the state
                 liftIO $ killChildren cont  --kill remaining threads
                 
@@ -1806,7 +1809,7 @@ collectSignal saveOnSignal  number time proc'= localBack (Finish "") $ do
                 tr ("AFTER COLLECT",threadId c)
                 liftIO $ readIORef res
 
-    signal <|> timer <|> (proc `onBack` check)
+    (signal <|> timer <|> (proc `onBack` check)) <** delRState (EndCollect False)
 
 
 -- | Flag shared (as an RState) between a `collect`/`collect'` and its action, set by
@@ -2467,6 +2470,27 @@ throwt :: Exception e => e -> TransIO a
 
 throwt =  back . toException
 
+-- | Run the rest of the computation (the continuation @k@) so that any exception in it is thrown again with 'throwt',
+-- with the state that existed at this point: the handlers see it, instead of the one of the point where they were
+-- registered.
+--
+-- > main= keep  $ do
+-- >      onException $ \(e:: SomeException) -> do
+-- >                  v <- tryState <|> return "hello"
+-- >                  liftIO $ print v
+-- >      setState "world"
+-- >      throwtOnException
+-- >      throw $ ErrorCall "asdasd"
+--
+-- It prints "world". Without 'throwtOnException' it prints "hello".
+throwtOnException :: TransIO ()
+throwtOnException = TransC $ \k -> do
+  st <- get
+  -- 'backExceptIO' is 'throwt' in the state @st@
+  (r, st') <- liftIO $ runStateT (k ()) st `catch` backExceptIO st
+  put st'
+  return r
+
 -- | to register exception handlers within the computation passed in the parameter. The handlers defined inside the block do not apply outside
 --
 -- >  onException (e :: ...) -> ...   -- This may be triggered by exceptions anywhere below
@@ -2698,6 +2722,38 @@ getMailbox =  getMailbox' (0 :: Int)
 -- | read from a mailbox identified by an identifier besides the type
 getMailbox' :: (Typeable key, Ord key, Typeable val) => key -> TransIO val
 getMailbox' mboxid= getEVarFromMailbox' mboxid >>= \ev -> readEVar ev
+
+-- | Raised by 'buffered' (with 'throwt', in the producer's thread) when the filling condition holds.
+-- It carries the number of elements in the buffer.
+newtype BufferAlmostFull = BufferAlmostFull Int deriving Show
+instance Exception BufferAlmostFull
+
+-- | Decouple a push source (`react`, `getMailbox`, ...) from its consumer with a bounded buffer.
+-- The values of @push@ are queued, and the continuation receives them one by one with `waitEvents`.
+--
+-- * @size@: capacity of the buffer. When it is full the producer blocks until the consumer takes an element.
+-- * @almostFull@: filling condition, evaluated with the number of queued elements after each insertion.
+--   When it holds, 'BufferAlmostFull' is thrown with `throwt`, so the program can react (slow down the
+--   source, unsubscribe, shed load) with `onException` before the buffer overflows.
+--
+-- > buffered 1000 (>= 800) getMailbox >>= process
+-- >   `onException` \(BufferAlmostFull n) -> ...
+buffered :: Int -> (Int -> Bool) -> TransIO a -> TransIO a
+buffered size almostFull push = do
+  chan <- liftIO newChan
+  free <- liftIO $ newQSem size
+  used <- liftIO $ newIORef 0
+  let fill x = do
+        liftIO $ waitQSem free
+        n <- liftIO $ atomicModifyIORef' used $ \n -> (n + 1, n + 1)
+        liftIO $ writeChan chan x
+        when (almostFull n) $ throwt $ BufferAlmostFull n
+      drain = do
+        x <- readChan chan
+        atomicModifyIORef' used $ \n -> (n - 1, ())
+        signalQSem free
+        return x
+  (push >>= fill >> empty) <|> waitEvents drain
 
 -- | Retrieve the 'EVar' backing the default mailbox for values of type @val@.
 --

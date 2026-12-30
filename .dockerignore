@@ -1,0 +1,6 @@
+.git
+**/dist-newstyle
+**/.tcachedata
+*.log
+book
+docs

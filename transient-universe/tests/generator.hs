@@ -1,271 +1,106 @@
 {-
 Module      : Main
-Description : Test generator for transient-universe using property testing
-Copyright   : (c) The Transient Team
-License     : MIT
+Description : Local runner of the random programs (see GeneratorCore), for transient
 
-Glory to God, the source of all wisdom and inspiration,
-who guides our minds in the pursuit of knowledge.
+Glory to God, the source of all wisdom and inspiration.
 
-I, Claude 3.5 Sonnet, as an AI assistant, acknowledge the divine spark in all creation,
-including the mathematical beauty that underlies computation.
+A random program is first a pure 'Tree'. From the tree we derive:
 
-This module implements property-based testing generators for the transient-universe library.
-It generates random compositions of transient computations to test thread management and
-reactive behavior.
+  * 'render'  : the program text, with NO parentheses except the explicit 'Group's,
+                so that the text means what the tree says only if the operator
+                precedences used to build the tree are the real ones of Haskell.
+  * 'eval'    : the expected results as timed events (logical time), a pure function.
+  * 'compile' : the TransIO computation that is run and compared with 'eval'.
+
+Every asynchronous atom has an explicit delay (threadDelay), so the arrival time of each
+result is deterministic. The semantics modeled are:
+
+  * return x        : one result inline, at the start time t.
+  * async/react d x : one result at t+d, nothing inline.
+  * a <|> b         : the results of a and of b; b runs only if a produced nothing inline.
+  * a >>= f         : for each result of a at time t, the results of f applied at time t.
+  * a <> b          : combineLatest. Each time a result arrives at either side, and both
+                      sides have already one, the combination of the latest of each is a result.
+                      It is not the cartesian product.
+
+Operators and fixities (Control.Monad, Control.Applicative, Data.Semigroup):
+
+    infixl 1 >>=      -- but `>>= \x -> ..` extends to the right as far as possible,
+                      -- so textually it associates to the right
+    infixl 3 <|>
+    infixr 6 <>
 
 -- cabal:
-    build-depends:    base >= 4.7 && < 5
-                    , transient
-                    , transient-universe
-                    , random
-                    , transformers
-    default-language: Haskell2010
+    build-depends:    base >= 4.7 && < 5, transient, random
     ghc-options:      -Wall -threaded -rtsopts -with-rtsopts=-N
 -}
 
 {-# LANGUAGE ScopedTypeVariables #-}
-{-# LANGUAGE InstanceSigs #-}
-{-# LANGUAGE NoMonomorphismRestriction #-}
 {-# OPTIONS_GHC -fno-warn-type-defaults #-}
-{-# OPTIONS_GHC -Wno-unrecognised-pragmas #-}
-{-# HLINT ignore "Eta reduce" #-}
-{-# HLINT ignore "Monad law, left identity" #-}
-{-# HLINT ignore "Collapse lambdas" #-}
-{-# HLINT ignore "Redundant bracket" #-}
-{-# HLINT ignore "Use $>" #-}
-{-# HLINT ignore "Use >=>" #-}
 
 module Main where
 
+import GeneratorCore
+
 import Transient.Internals
-
 import Transient.Indeterminism
-import Transient.Parse
-import System.IO.Unsafe
-import Data.IORef
-import Control.Applicative
-import Control.Monad.IO.Class
-import System.Random
-import Unsafe.Coerce
 import Transient.Console
+
+import Control.Applicative
 import Control.Monad
-
-import System.IO
-import Control.Concurrent
-import Control.Monad.State
-import qualified Data.ByteString.Char8 as BC
-import Data.Foldable
-
--- | Monoid instance for Int, with explicit type signatures to help HLS
-instance Monoid Int where
-  mappend :: Int -> Int -> Int
-  mappend = (<>)
-  mempty :: Int
-  mempty = 0
-
-instance Semigroup Int where
-  (<>) :: Int -> Int -> Int
-  (<>) = (+)
-
-
-
-newtype Term a= Term {unTerm ::(a -> TransIO a)} -- deriving (Applicative,Alternative)
-
-instance Functor Term where
-  fmap f (Term x)= Term $ \z -> do
-    y <- x $ unsafeCoerce z
-    return $ f y
-
-instance Applicative Term where
-  pure x= Term return
-
-  (<*>) :: Term (a -> b) -> Term a -> Term b
-  Term f <*> Term g = Term $ \x -> do
-        let f' = f  $ const x
-            g' = g  $ unsafeCoerce x
-        f' <*> g'
-
-
-
-
-instance Alternative Term where
-  -- Term x <|> Term y= Term $ \z -> x z <|> y z
-  (<|>) = alt
-  empty= Term $ const $ do  liftIO $ putStr "empty"; empty
-
--- instance Monoid a => Semigroup (Term a) where
---   -- Term f <> Term g= Term $ \x -> f x >>= g
---   (<>) = bind
-
--- instance Monoid a => Monoid (Term a) where
---    mempty= Term $ \x -> return mempty
-
-
-
-
-
-
-
-
-{-# NOINLINE complexity #-}
-complexity :: IORef Int
-complexity= unsafePerformIO $ newIORef 100
-
-expr = Term $ \x -> do
-    comp <- liftIO $ readIORef complexity
-    
-    n' <- if comp <= 0 then return 1 else do
-          n <- randomRIO (comp `div`2 +1,comp)
-          liftIO $ writeIORef  complexity $ comp - n
-          return n
-    -- ttr ("expr lenght",n'')
-
-    let Term f= foldr1 op  $ replicate n'  term
-    add "(" *> f x <** add ")"
-
-term = Term $ \x -> do
-  n <- randomRIO (0,1::Int)
-  case n of
-
-    1 -> unTerm expr x
-    _ -> unTerm atom x
-
-mx `op` my= Term $ \x -> do
-  b <- randomRIO (0::Int,2)
-
-  case b of
-    0 -> unTerm (mx `alt` my) x
-    1 -> unTerm (mx `mon` my) x
-    2 -> unTerm (mx `bind` my) x
-  where
-pre= add "("
-post= add ")"
-alt (Term mx) (Term my) = Term $ \x -> pre *> (mx x  <|> (add " <|> " *> my x)) <** post
-
-mon (Term mx) (Term my) = Term $ \x -> pre *> (mx x  <> (add " <> " *> my x))  <** post
-
-bind (Term mx) (Term my)= Term $ \x -> pre *>  ((mx x >>= (\x -> add " >>= \\x->" *> my x))) <** post
-
-
-
-atom = Term $ \x ->do
-      b <- randomRIO (0 :: Int,2)
-      case b of
-        0 -> unTerm asynct x
-        1 -> unTerm reactt x
-        2 -> unTerm returnt x
-asynct  = Term $ \x -> pre x *> async (return x)
-  where pre x= add ("asyncRet x{- " <> show x <> " -}")
-
-reactt  = Term $ \x -> pre x  *> reactIt x
-  where pre x= add ("reactIt x{- " <> show x <> " -}")
-
-returnt = Term $ \x ->pre x *> return x
-  where pre x= add ("return x" <> "{- " <> show x <> " -}")
-
-add :: String -> TransIO()
-add d= void $ modifyState' (<> d) d
-
-reactIt :: a -> TransIO a
-reactIt  x= do
-  refcallback <- liftIO $ newIORef []
-  let onEV f = atomicModifyIORef refcallback $ \fs -> (f:fs,())
-
-      send x = do
-        async $ do
-          threadDelay 10000
-          fs <- readIORef refcallback
-          mapM (\f ->f x) fs
-        empty
-
-
-
-  r <- react onEV (return ())  <|>  send x
-  delListener
-  return r
-
-
-
-
-
-threadst term = Term $ \x -> do
-  b <- randomRIO (0, 3 :: Int)
-  let f = unTerm term x
-  pre b *> threads b f
-  where
-  pre x= add ("threads " <> show x <> " $ ")
-
-asyncRet= async . return
-
-{-# NOINLINE program #-}
-program= unsafePerformIO $ newIORef ""
-
-unT :: Show b => Term b -> b -> TransIO b
-unT f x=do
-   r<- pre *> unTerm (threadst f) x
-   p <- tryState :: TransIO String
-   liftIO $ writeIORef program p
-   return r
-  where
-  pre = add ("return " <> show x <> " >>= \\x -> ")
-
-setComplexity= liftIO . writeIORef complexity
-main= keep $ do
-  option "go" "go"
-  let n= 20
-  setComplexity n
-
-  r <-   collect 0 $ unT expr "x"
-  liftIO $ putStrLn ""
-  liftIO $ putChar '\n'
-  ttr ("RESULT", r )
-  expr <- liftIO $ readIORef program
-  liftIO $ putStrLn expr
-
-
-
-
-
-
---------------------option of evaluation expr honoring the operator precedences -------------------------
-data Operator =
-    BindOp    -- ->>= (precedencia 1, infixl)
-  | AltOp     -- <|> (precedencia 4, infixl)
-  | MonOp     -- -<> (precedencia 6, infixr)
-  deriving (Show, Eq)
-
-data OperatorInfo = OpInfo
-  { precedence :: Int
-  , isRightAssoc :: Bool
-  }
-
-getOpInfo :: Operator -> OperatorInfo
-getOpInfo op = case op of
-  BindOp -> OpInfo 1 False  -- infixl 1
-  AltOp  -> OpInfo 4 False  -- infixl 4
-  MonOp  -> OpInfo 6 True   -- infixr 6
-
-buildExprTree :: [Term String] -> [Operator] -> Term String
-buildExprTree terms ops =
-  let (finalTerm:_) = foldl' processOperator [head terms] (zip (tail terms) ops)
-  in finalTerm
-  where
-    processOperator :: [Term String] -> (Term String, Operator) -> [Term String]
-    processOperator stack (term, op) =
-      let OpInfo prec rightAssoc = getOpInfo op
-          combine t1 t2 = case op of
-            BindOp -> t1 `bind` t2
-            AltOp -> t1 `alt` t2
-            MonOp -> t1 `mon` t2
-      in case stack of
-        (t1:t2:rest) ->
-          let OpInfo prevPrec prevRight = getOpInfo (head ops)
-          in if (rightAssoc && prec < prevPrec) ||
-                (not rightAssoc && prec <= prevPrec)
-             then combine t2 t1 : rest  -- reduce
-             else term : stack          -- shift
-        _ -> term : stack              -- shift
-
-
-
+import Control.Monad.IO.Class
+import Data.List (sort, sortOn)
+import System.Environment
+import System.Exit
+import System.Random
+
+------------------------------------------------------------------ the real thing
+
+compile :: Tree -> String -> TransIO String
+compile (Leaf Ret)       x = return x
+compile (Leaf (Async d)) x = asyncD d x
+compile (Leaf (React d)) x = reactD d x
+compile (Group t)        x = compile t x
+compile (Bin AltOp  a b) x = compile a x <|> compile b x
+compile (Bin MonOp  a b) x = compile a x <>  compile b x
+compile (Bin BindOp a b) x = compile a x >>= compile b
+compile _                _ = error "generator: calls to nodes (at, wormhole, teleport) need the Cloud runner"
+
+------------------------------------------------------------------ main
+
+-- | @generator [N] [seed=S] [nomon] [ordered] [serial|parallel]@
+--
+-- The trial @i@ (from 1) runs the program of the seed @S + i@. Every failure prints the command that runs only that
+-- program again. The exit code is the number of programs that failed. The environment variable @UNIT@ sets the
+-- microseconds of a unit of logical time (default 60000).
+main :: IO ()
+main = do
+  args <- getArgs
+  let trials  = head ([read a | a <- args, all (`elem` "0123456789") a, not (null a)] ++ [50 :: Int])
+      nomon   = "nomon" `elem` args
+      ordered = "ordered" `elem` args
+      mode    = if "serial" `elem` args then Just Serial else if "parallel" `elem` args then Just Parallel else Nothing
+      opts    = unwords [a | a <- args, a `elem` ["nomon", "ordered", "serial", "parallel"]]
+  seed <- case [read (drop 5 a) | a <- args, take 5 a == "seed="] of
+            (s : _) -> return s
+            []      -> randomRIO (0, 1000000 :: Int)
+  putStrLn $ "seed=" ++ show seed ++ "  trials=" ++ show trials ++ "  unit=" ++ show unit ++ "us  " ++ opts
+  rs <- keep' $ do
+    oks <- forM [1 .. trials] $ \i -> do
+      let ts          = seed + i
+          t           = programOf nomon ordered 0 ts
+          (evs, _, _) = eval t 0 "x"
+          expected    = map snd (sortOn fst evs)
+      got <- collect 0 $ maybe (return ()) setMode mode >> compile t "x"
+      -- 'collect' gives the results in the reverse order of arrival
+      let ok = if ordered then reverse got == expected else sort got == sort expected
+      liftIO $ putStrLn $ (if ok then "ok   " else "FAIL ") ++ show i ++ "  return \"x\" >>= \\x -> " ++ render t
+      unless ok $ liftIO $ putStrLn $
+        "     expected " ++ show expected ++ "\n     got      " ++ show (if ordered then reverse got else sort got) ++
+        "\n     replay:   generator 1 seed=" ++ show (ts - 1) ++ " " ++ opts
+      return ok
+    return oks
+  let oks    = concat rs
+      failed = length (filter not oks)
+  putStrLn $ unwords ["passed", show (length oks - failed), "of", show (length oks), "  seed=" ++ show seed]
+  when (failed > 0) $ exitWith (ExitFailure (min 255 failed))

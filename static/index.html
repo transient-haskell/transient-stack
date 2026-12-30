@@ -34,7 +34,15 @@
     .branch-btn { visibility: hidden; border: none; background: none; cursor: pointer; padding: 0 4px 0 0; color: #555; }
     .endpoint-item.has-branch > .endpoint-header .branch-btn { visibility: visible; }
     .endpoint-item.collapsed > :not(.endpoint-header) { display: none !important; }
+    .endpoint-desc { white-space: pre-wrap; color: #333; font-size: 0.85rem; margin: 4px 0 2px 0; }
+    .method-badge { font-size: 0.7rem; font-weight: normal; color: #555; border: 1px solid #bbb; border-radius: 3px; padding: 0 4px; margin-right: 6px; white-space: nowrap; }
+    .field-type { color: #888; font-size: 0.75rem; }
+    .raw-bar { margin: 4px 0 0 0; font-size: 0.78rem; color: #444; }
+    .raw-bar .status-bad { color: #b00020; font-weight: bold; }
+    .raw-bar pre { background: #2d2d2d; color: #f8f8f2; padding: 8px; border-radius: 4px; overflow-x: auto; white-space: pre-wrap; word-break: break-all; margin: 4px 0 0 0; }
+    .field-help { color: #666; font-size: 0.78rem; margin: 1px 0 4px 0; white-space: pre-wrap; }
     .endpoint-title {
+      white-space: pre-wrap;
       margin-right: auto;
       font-weight: bold;
       cursor: default;
@@ -177,12 +185,13 @@
         (typeof req.reqbody === 'number' || typeof req.reqbody === 'string' || typeof req.reqbody === 'boolean');
       var isObj = method !== 'GET' && req.reqbody && typeof req.reqbody === 'object' && !Array.isArray(req.reqbody);
 
+      var info = item._info;
       if (isPrim) {
         var bodyInput = item._bodyInputId && document.getElementById(item._bodyInputId);
         if (bodyInput) {
           if (bodyInput.type === 'number') body = bodyInput.value === '' ? null : Number(bodyInput.value);
           else if (bodyInput.type === 'checkbox') body = bodyInput.checked;
-          else body = bodyInput.value;
+          else body = isSecret(info, 'body') && bodyInput.value ? '********' : bodyInput.value;
         }
       } else if (isObj) {
         body = {};
@@ -194,7 +203,7 @@
           if (inp) {
             if (inp.type === 'number') body[k] = inp.value === '' ? null : Number(inp.value);
             else if (inp.type === 'checkbox') body[k] = inp.checked;
-            else body[k] = inp.value;
+            else body[k] = isSecret(info, k) && inp.value ? '********' : inp.value;
           }
         }
       }
@@ -207,6 +216,7 @@
 
       var cmd = 'curl -X ' + method;
       cmd += ' \\\n  -H \'Content-Type: application/json\'';
+      if (item._info && item._info.auth) cmd += ' \\\n  -H "Authorization: Bearer $API_KEY"';
 
       var rawHdrs = item._headersTa ? item._headersTa.value : req.reqheaders;
       if (rawHdrs) {
@@ -223,9 +233,10 @@
         cmd += ' \\\n  -H \'Cookie: ' + document.cookie + '\'';
       }
 
-      if (body !== undefined && body !== null && method !== 'GET') {
+      if (method !== 'GET') {   // the console always sends JSON: no data at all is the empty text
+        if (body === undefined || body === null) body = '';
         try {
-          var bodyStr = typeof body === 'string' ? body : JSON.stringify(body);
+          var bodyStr = JSON.stringify(body);
           cmd += ' \\\n  -d \'' + bodyStr.replace(/'/g, '\'\\\'\'') + '\'';
         } catch (e) {}
       }
@@ -237,10 +248,11 @@
     // ============================================================
     // curl helper
     // ============================================================
-    function appendCurlToDiv(div, method, url, body, headersTa) {
+    function appendCurlToDiv(div, method, url, body, headersTa, info) {
       // console.log("CURL building for", method, url, "body type:", typeof body);
       let cmd = `curl -X ${method}`;
       cmd += ` \\\n  -H 'Content-Type: application/json'`;
+      if (info && info.auth) cmd += ` \\\n  -H "Authorization: Bearer $API_KEY"`;
 
       const rawHdrs = headersTa ? (headersTa.value || headersTa) : null;
       if (rawHdrs) {
@@ -256,9 +268,10 @@
         cmd += ` \\\n  -H 'Cookie: ${document.cookie}'`;
       }
 
-      if (body !== undefined && body !== null && method !== 'GET') {
+      if (method !== 'GET') {   // the console always sends JSON: no data at all is the empty text
+        if (body === undefined || body === null) body = '';
         try {
-          const s = typeof body === 'string' ? body : JSON.stringify(body);
+          const s = JSON.stringify(body);
           cmd += ` \\\n  -d '${s.replace(/'/g, "'\\''")}'`;
         } catch (e) {
           console.error("JSON.stringify body failed", e, body);
@@ -345,17 +358,43 @@ function showCut(container) {
 }
 
 async function handleResponse(res, container) {
+  let raw = "";
+  try { await readResponse(res, container, t => { raw += t; }); }
+  finally { showRaw(res, container, raw); }
+}
+
+// The status of the response and, behind a button, the response as the server sent it
+function showRaw(res, container, raw) {
+  container.querySelectorAll(":scope > .raw-bar").forEach(b => b.remove());
+  const bar = document.createElement("div");
+  bar.className = "raw-bar";
+  const status = document.createElement("span");
+  status.textContent = "Response " + res.status + (res.statusText ? " " + res.statusText : "");
+  if (res.status >= 400) status.className = "status-bad";
+  const btn = document.createElement("button");
+  btn.textContent = "view raw response";
+  btn.style.cssText = "margin-left:8px;padding:0 6px;font-size:0.75rem;";
+  const pre = document.createElement("pre");
+  pre.style.display = "none";
+  pre.textContent = "HTTP " + res.status + (res.statusText ? " " + res.statusText : "") + "\n\n" + raw;
+  btn.onclick = () => { pre.style.display = pre.style.display === "none" ? "block" : "none"; };
+  bar.appendChild(status); bar.appendChild(btn); bar.appendChild(pre);
+  container.appendChild(bar);
+}
+
+async function readResponse(res, container, onText) {
   const render = (v) => {
     if (Array.isArray(v)) v.forEach(it => renderItem(it, container));
     else renderItem(v, container);
   };
-  const renderValues = (texts) => texts.forEach(t => {
+  const renderValues = (texts) => texts.filter(t => t.trim() !== "").forEach(t => {
     try { render(JSON.parse(t)); }
     catch (e) { console.warn("PARSE FAIL:", e.message, "chunk:", t.substring(0, 120)); }
   });
 
   if (!res.body) {
     const text = await res.text();
+    onText(text);
     renderValues(splitJSONValues(text, true).values);
     return;
   }
@@ -374,13 +413,68 @@ async function handleResponse(res, container) {
       return;
     }
     if (done) break;
-    pending += decoder.decode(value, { stream: true });
+    const piece = decoder.decode(value, { stream: true });
+    onText(piece);
+    pending += piece;
     const r = splitJSONValues(pending, false);
     renderValues(r.values);
     pending = r.rest;
   }
   // the response has ended: what is left is complete (a number or a literal at the end)
   renderValues(splitJSONValues(pending + decoder.decode(), true).values);
+}
+
+// What the endpoints say about themselves. `msg` is a string, or an object:
+//   { title, description, fields: { <field of the body>: explanation }, params: [ explanation of each parameter of the URL ] }
+// Any other object is shown as readable text, never as JSON (the JSON of the message is behind the button Msg).
+function describeMsg(msg) {
+  if (typeof msg === "string") return { title: msg };
+  if (msg && typeof msg === "object" && !Array.isArray(msg) && typeof msg.title === "string") return Object.assign({}, msg);   // a copy: a heading is its own msg and would point to itself
+  return { title: humanize(msg) };
+}
+
+// Fields that hold a secret: the typed text is hidden, and it does not go into the curl that the page shows
+const SECRET_KEY = /password/i;
+// The type of a field, deduced from its example value (an empty text is a text; null is an optional value)
+function typeOfValue(v) {
+  if (v === null || v === undefined) return "optional";
+  if (typeof v === "number") return "number";
+  if (typeof v === "boolean") return "true/false";
+  if (Array.isArray(v)) return "list";
+  return typeof v === "object" ? "object" : "text";
+}
+
+function isSecret(info, key) {
+  return SECRET_KEY.test(key) || !!(info && info.secrets && info.secrets.indexOf(key) >= 0);
+}
+function maskBody(body, info) {
+  if (body === null || body === undefined) return body;
+  if (typeof body === "object") {
+    var out = {};
+    Object.keys(body).forEach(function (k) { out[k] = isSecret(info, k) && body[k] ? "********" : body[k]; });
+    return out;
+  }
+  return isSecret(info, "body") && body ? "********" : body;
+}
+
+const TIME_KEY = /(time|ends|expires|lastused|last_used)$/i;
+
+// A value as readable text: lines "name: value", lists one item per line, times as dates
+function humanize(v, ind, key) {
+  ind = ind || "";
+  if (v === null || v === undefined) return "-";
+  if (typeof v === "number" && key && TIME_KEY.test(key) && v > 1e9) return new Date(v * 1000).toLocaleString();
+  if (typeof v !== "object") return String(v);
+  if (Array.isArray(v)) {
+    if (!v.length) return "(none)";
+    if (v.every(function (x) { return x === null || typeof x !== "object"; })) return v.join(", ");
+    return v.map(function (x, i) { return ind + (i + 1) + ".\n" + humanize(x, ind + "  "); }).join("\n");
+  }
+  return Object.keys(v).map(function (k) {
+    var x = v[k];
+    var flat = x === null || typeof x !== "object" || (Array.isArray(x) && x.every(function (y) { return y === null || typeof y !== "object"; }));
+    return flat ? ind + k + ": " + humanize(x, "", k) : ind + k + ":\n" + humanize(x, ind + "  ");
+  }).join("\n");
 }
 
 const renderItem = (item, container) => {
@@ -396,17 +490,19 @@ const renderItem = (item, container) => {
 
   const title = document.createElement("span");
   title.className = "endpoint-title";
-  (function () {
-    if (typeof item === "string") {
-      title.textContent = item;
-    } else if (item && typeof item === "object" && "msg" in item) {
-      // msg puede ser string, número, array u objeto
-      title.textContent = typeof item.msg === "string" ? item.msg : JSON.stringify(item.msg);
-    } else {
-      var jsonStr = JSON.stringify(item, null, 2);
-      title.textContent = jsonStr.split('\n')[0]; // primera línea
-    }
+  const info = (function () {
+    if (typeof item === "string") return { title: item };
+    if (item && typeof item === "object" && "msg" in item) return describeMsg(item.msg);
+    return describeMsg(item);   // a message sent alone with moutput: a text, or { title, description } as the headings of the groups
   })();
+  title.textContent = info.title;
+  const reqInfo = item && typeof item === "object" ? item.req : null;
+  const badge = reqInfo ? document.createElement("span") : null;
+  if (badge) {
+    badge.className = "method-badge";
+    badge.textContent = reqInfo.reqtype === "GET" ? "GET: reads" : reqInfo.reqtype + ": sends data, may change something";
+  }
+  if (item && typeof item === "object") item._info = info;
 
   const buttons = document.createElement("span");
   buttons.className = "endpoint-buttons";
@@ -469,6 +565,7 @@ const renderItem = (item, container) => {
   }
 
   header.appendChild(title);
+  if (badge) header.appendChild(badge);
   header.appendChild(buttons);
 
   const branchBtn = document.createElement("button");
@@ -480,6 +577,12 @@ const renderItem = (item, container) => {
   };
   header.insertBefore(branchBtn, header.firstChild);
   wrapper.appendChild(header);
+  if (info.description || info.auth) {
+    const desc = document.createElement("div");
+    desc.className = "endpoint-desc";
+    desc.textContent = (info.description || "") + (info.auth ? "\n\nNeeds a token: log in first (this page then uses your session), or send an API key in the header 'Authorization: Bearer <key>'." + (info.auth.scope ? " The token needs the scope '" + info.auth.scope + "'." : "") : "");
+    wrapper.appendChild(desc);
+  }
   wrapper.appendChild(msgSection);
   wrapper.appendChild(formSection);
   wrapper.appendChild(curlSection);
@@ -557,6 +660,7 @@ if (method !== "GET" && req.reqbody && typeof req.reqbody === "string") {
       method !== "GET" &&
       req.reqbody !== null &&
       req.reqbody !== undefined &&
+      (req.reqbody !== "" || !!(info.fields && info.fields.body)) &&   // an empty text is "no body" unless the endpoint explains its body
       (typeof req.reqbody === "number" ||
         typeof req.reqbody === "string" ||
         typeof req.reqbody === "boolean");
@@ -568,10 +672,17 @@ if (method !== "GET" && req.reqbody && typeof req.reqbody === "string") {
 
     // Mostrar inputs de parámetros inmediatamente
     if (hasVars) {
-      Object.keys(vars).forEach(varName => {
+      Object.keys(vars).forEach((varName, i) => {
+        const help = info.params && info.params[i];
         const label = document.createElement("label");
-        label.textContent = `${varName}: `;
+        label.textContent = help ? "" : `${varName} (${varName.toLowerCase().includes("int") ? "number" : "text"}): `;
         label.style.cssText = "display:block;margin-top:4px;";
+        if (help) {
+          const h = document.createElement("div");
+          h.className = "field-help";
+          h.textContent = help;
+          formSection.appendChild(h);
+        }
         const inp = document.createElement("input");
         inp.id = `var_${varName}_${Math.random().toString(16).slice(2)}`;
         inp.type = varName.toLowerCase().includes("int") ? "number" : "text";
@@ -585,8 +696,14 @@ if (method !== "GET" && req.reqbody && typeof req.reqbody === "string") {
     }
     if (isPrimitiveBody) {
       const label = document.createElement("label");
-      label.textContent = "body:";
+      label.textContent = `body (${typeOfValue(req.reqbody)}):`;
       label.style.cssText = "display:block;margin-top:4px;";
+      if (info.fields && info.fields.body) {
+        const h = document.createElement("div");
+        h.className = "field-help";
+        h.textContent = info.fields.body;
+        formSection.appendChild(h);
+      }
       const inp = document.createElement("input");
       inp.id = `var_body_${Math.random().toString(16).slice(2)}`;
       inp.onkeydown = (e) => { if (e.key === "Enter") btn.click(); };
@@ -597,7 +714,7 @@ if (method !== "GET" && req.reqbody && typeof req.reqbody === "string") {
       } else if (typeof req.reqbody === "boolean") {
         inp.type = "checkbox"; inp.checked = req.reqbody;
       } else {
-        inp.type = "text"; inp.value = req.reqbody;
+        inp.type = isSecret(info, "body") ? "password" : "text"; inp.value = req.reqbody;
       }
       formSection.appendChild(label);
       formSection.appendChild(inp);
@@ -605,8 +722,15 @@ if (method !== "GET" && req.reqbody && typeof req.reqbody === "string") {
       item._bodyFieldIds = {};
       Object.entries(req.reqbody).forEach(([key, value]) => {
         const label = document.createElement("label");
-        label.textContent = `${key}: `;
+        label.textContent = `${key} (${typeOfValue(value)}${value === null ? ", leave empty if not needed" : ""}): `;
         label.style.cssText = "display:block;margin-top:4px;";
+        formSection.appendChild(label);
+        if (info.fields && info.fields[key]) {
+          const h = document.createElement("div");
+          h.className = "field-help";
+          h.textContent = info.fields[key];
+          formSection.appendChild(h);
+        }
         const inp = document.createElement("input");
         inp.id = `body_${key}_${Math.random().toString(16).slice(2)}`;
         inp.onkeydown = (e) => { if (e.key === "Enter") btn.click(); };
@@ -616,10 +740,9 @@ if (method !== "GET" && req.reqbody && typeof req.reqbody === "string") {
         } else if (typeof value === "boolean") {
           inp.type = "checkbox"; inp.checked = value;
         } else {
-          inp.type = "text"; inp.value = value ?? "";
+          inp.type = isSecret(info, key) ? "password" : "text"; inp.value = value ?? "";
         }
         item._bodyFieldIds[key] = inp.id;
-        formSection.appendChild(label);
         formSection.appendChild(inp);
       });
     }
@@ -684,7 +807,7 @@ if (method !== "GET" && req.reqbody && typeof req.reqbody === "string") {
         try {
           console.log("SEND", method, finalUrl);
           const res = await fetch(finalUrl, { method, headers: { "Content-Type": "application/json" } });
-          appendCurlToDiv(curlSection, method, finalUrl, undefined, headersTa);
+          appendCurlToDiv(curlSection, method, finalUrl, undefined, headersTa, info);
           await handleResponse(res, wrapper);
         } catch (e) {
           console.error(e);
@@ -712,7 +835,7 @@ if (method !== "GET" && req.reqbody && typeof req.reqbody === "string") {
       try {
         console.log("SEND", method, finalUrl, fetchOpts.body || "(no body)");
         const res = await fetch(finalUrl, fetchOpts);
-        appendCurlToDiv(curlSection, method, finalUrl, body, headersTa);
+        appendCurlToDiv(curlSection, method, finalUrl, maskBody(body, info), headersTa, info);
         await handleResponse(res, wrapper);
       } catch (e) {
         console.error(e);

@@ -80,5 +80,26 @@ expect "files: the closures of the path to a job are all stored" 'n1 during: clo
 
 expect "federated: two peers, three workers announced at runtime, every peer gets all the aggregates" 'n0: .*\[11002,11003\];;n0: .*\[11004\];;n1: .*\[11002,11003\];;n1: .*\[11004\];;errors: $' ./runfederated.sh fed federated 11000
 
+expect "connect': a node that connects with add/.../y and the nodes of the other end get to know each other" 'n0: \[11100,11101,11102\];;n1: \[11100,11101,11102\];;n2: \[11100,11101,11102\];;errors: $' ./runconnect.sh conn connectnodes 11100
+expect "exploreNet: a chain of three nodes, the crawl reaches the node that the leader does not know" 'n0: \[11300,11301,11302\] ;;errors: $' ./runpatterns.sh px patternstest 11300 explore
+count  "exploreNetUntil: the same chain gives one result"  1 'n0: \[1131[0-2]\] $'  ./runpatterns.sh pu patternstest 11310 until
+expect "clustered: one result per node"                  'n0: \[11320\] \[11321\] \[11322\] ;;errors: $' ./runpatterns.sh pc patternstest 11320 clustered
+expect "mclustered: the results of the three nodes in one" 'n0: \[11330,11331,11332\] ;;errors: $' ./runpatterns.sh pm patternstest 11330 mclustered
+expect "syncNodes []: the program does not go on"        'n0: $;;errors: $' ./runpatterns.sh ps patternstest 11340 syncempty
+expect "job: the process is killed with SIGKILL right after a job, the restart goes on after it" 'run1: before 1 after 1  run2: before 0 after 1' ./runjobkill.sh jk jobkill 11500
+
+# --- the link between two nodes fails in the middle of a stream (both alive), and a node dies in the middle of a stream
+if [ -w /etc/hosts ]; then      # runcut.sh writes /etc/hosts
+  expect "streamcut: the link fails and recovers, every result arrives"  'missing:  none  pending jobs: 0  cut: [1-9]'  ./runcut.sh cut streamcut 11200
+fi
+expect "streamcut: the calling node dies, the called one stays idle"     'called node idle: yes  connection errors: 1'    ./rundead.sh dead streamcut 11210
+
+expect "claimjobs: several pings launch each job only once"               'claimed: 1 0'                              ./claimjobs
+
+expect "lostsend: the request of a call is lost, the job sends it again"   'called=1 got=1 jobs=0'                     ./runlost.sh lostreq lostsend 11220 request
+expect "lostsend: the response is lost, the call is executed again"       'called=2 got=1 jobs=0'                     ./runlost.sh lostresp lostsend 11230 response
+
+expect "replay: failures are stored, run again later, packed and run again in an empty directory" 'TEST END 12 of 12' ./runreplay.sh
+
 echo "$((n - FAILS)) of $n scenarios passed"
 exit $FAILS

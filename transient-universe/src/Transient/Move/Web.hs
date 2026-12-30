@@ -34,6 +34,7 @@ module Transient.Move.Web
     optionEndpoints,
     getCookie,
     setCookie,
+    setStatus,
     
   )
 where
@@ -427,11 +428,13 @@ optionEndpoints = do
 -- | Flush any pending @Set-Cookie@ headers accumulated via 'setCookie' to the connection.
 sendCookies :: Connection -> TransIO ()
 sendCookies conn= do
-      cookies <- getCookiesStr
-      when (not $ BS.null cookies) $ do
-        msend conn cookies
-        -- the cookies are the last of the headers if nothing else is sent: the response may have no body yet
-        closeHeaders conn
+      open <- liftIO $ Set.member (idConn conn) <$> readIORef openHeaders
+      when open $ do
+        cookies <- getCookiesStr
+        when (not $ BS.null cookies) $ do
+          msend conn cookies
+          -- the cookies are the last of the headers if nothing else is sent: the response may have no body yet
+          closeHeaders conn
   where
   getCookies= tryState <|> return (Cookies [])
 
@@ -586,16 +589,26 @@ mstream stream = do
     when (not $ recover log) $ do
       node <- liftIO $ readIORef $ remoteNode conn
       previous <- liftIO $ do
-        atomicModifyIORef' streams $ \m -> (Set.insert (idConn conn) m, ())
+        atomicModifyIORef' keptResponses $ \m -> (Set.insert (idConn conn) m, ())
+        writeHead (idConn conn)   -- a stream does not make the client wait for its first message to know the status
         atomicModifyIORef' sessionStreams $ \m -> case node of
           Just n  -> (M.insert (nodeHost n) conn m, M.lookup (nodeHost n) m)
           Nothing -> (m, Nothing)
       forM_ previous $ \p -> when (idConn p /= idConn conn) $ endResponse p
       -- in a thread of its own: the finish must see only the stream, not the listeners of the other alternatives
       onFinish $ const $ do
-        liftIO $ atomicModifyIORef' streams $ \m -> (Set.delete (idConn conn) m, ())
+        liftIO $ atomicModifyIORef' keptResponses $ \m -> (Set.delete (idConn conn) m, ())
         endResponse conn
   stream
+
+-- | Sets the status of the response being served. It counts until the first byte of the response is written: a stream that
+-- has started keeps the status it had. A response that does not call it is a 200.
+--
+-- > setStatus 403 >> moutput "denied"
+setStatus :: Int -> TransIO ()
+setStatus status= do
+  conn <- tryState
+  liftIO $ setResponseStatus (idConn conn) status
 
 -- | Send a raw JSON fragment over the current chunked HTTP connection.
 -- Resolves the live browser connection via 'ensureWebConn' before sending.
@@ -603,19 +616,8 @@ sendFragment :: BS.ByteString -> TransIO ()
 sendFragment tosend = do
   conn <- tryState
   conn' <- ensureWebConn conn
+  sendCookies conn'   -- the cookies that were set go in the headers of the response, if they are still open
   msend conn' $ jsonChunk tosend
-
--- | The connections whose response is a stream ('mstream'): it is not ended when there is no thread to run.
-{-# NOINLINE streams #-}
-streams :: IORef (Set.Set Int)
-streams= unsafePerformIO $ newIORef Set.empty
-
--- | End the response of the request when the computation that serves it has no thread to run. A thread that only waits for
--- an event (the next 'minput', for example) does not count. A stream is ended by its own finish ('mstream').
-endWithResponse :: Connection -> TransIO ()
-endWithResponse conn= onWaitThreads $ const $ do
-  stream <- liftIO $ Set.member (idConn conn) <$> readIORef streams
-  when (not stream) $ endResponse conn
 
 -- | A chunk of the response with one JSON value. The value ends with a line feed: a client that reads the response as a
 -- stream (the browser does) does not see where a chunk ends, so two numbers sent one after the other would be read as one.

@@ -13,7 +13,11 @@
 
 {-# LANGUAGE   CPP, OverloadedStrings, BangPatterns, ScopedTypeVariables #-}
 
-module Transient.TLS(initTLS, initTLS') where
+module Transient.TLS(initTLS, initTLS', initTLSMutual
+#ifndef BROWSER
+ , getPeer
+#endif
+ ) where
 #ifndef BROWSER
 import           Transient.Internals
 import           Transient.Move.Defs
@@ -35,13 +39,16 @@ import qualified Data.ByteString.Lazy.Char8         as BL8
 import qualified Data.ByteString.Char8              as B
 import qualified Data.ByteString                    as BE
 
+import qualified Data.X509                          as X
 import qualified Data.X509.CertificateStore         as C
+import qualified Data.X509.Validation               as V
 import           Data.Default
 import           Control.Applicative
 import           Control.Exception                  as E hiding (onException)
 import           Control.Monad.State
 import           Control.Monad
 import           Data.IORef
+import           Data.Maybe
 import           Unsafe.Coerce
 import           System.IO.Unsafe
 import           System.Directory
@@ -57,29 +64,76 @@ initTLS =  initTLS' "cert.pem" "key.pem"
 
 -- | init TLS using  certificate.pem and a key.pem files
 initTLS' :: MonadIO m => FilePath -> FilePath -> m ()
-initTLS' certpath keypath = liftIO $ writeIORef
+initTLS' = installTLS Nothing
+
+-- | What is needed to verify both ends: the authority of the cluster and the certificate of this node
+data Mutual = Mutual { authority :: C.CertificateStore, credential :: TLS.Credential }
+
+-- | Like @initTLS'@, and both ends are verified: the node that is called and the one that calls must show a certificate
+-- signed by one of the certificates of the third file, valid for the host that each one says it is. Nothing is served in
+-- plain: the browsers have to use https and wss (they do not need a certificate). All the nodes of a cluster have to use it.
+--
+-- The third file is the authority of your own cluster. With the one of a public authority anybody could get a certificate.
+initTLSMutual :: MonadIO m => FilePath -> FilePath -> FilePath -> m ()
+initTLSMutual certpath keypath capath = liftIO $ do
+  ca   <- C.readCertificateStore capath >>= maybe (error $ "TLS: no certificates in " ++ capath) return
+  cred <- either error id <$> TLS.credentialLoadX509 certpath keypath
+  installTLS (Just $ Mutual ca cred) certpath keypath
+  writeIORef mutualTLS True
+
+installTLS :: MonadIO m => Maybe Mutual -> FilePath -> FilePath -> m ()
+installTLS mutual certpath keypath = liftIO $ writeIORef
   tlsHooks
   ( True
   , unsafeCoerce $ (TLS.sendData :: TLS.Context -> BL8.ByteString -> IO ())
   , unsafeCoerce $ (TLS.recvData :: TLS.Context -> IO BE.ByteString)
-  , unsafeCoerce $ Transient.TLS.maybeTLSServerHandshake certpath keypath
-  , unsafeCoerce $ Transient.TLS.maybeClientTLSHandshake
+  , unsafeCoerce $ Transient.TLS.maybeTLSServerHandshake mutual certpath keypath
+  , unsafeCoerce $ Transient.TLS.maybeClientTLSHandshake mutual
   , unsafeCoerce $ (Transient.TLS.tlsClose :: TLS.Context -> IO ())
   )
+
+-- | Why a chain of certificates is not accepted. The name is checked apart, by 'certificateNames'
+unsigned :: C.CertificateStore -> X.CertificateChain -> IO [V.FailedReason]
+unsigned ca = V.validate X.HashSHA256 V.defaultHooks V.defaultChecks{V.checkFQHN = False}
+                         ca (V.exceptionValidationCache []) ("", B.empty)
+
+-- | Whether a certificate is valid for a host, given as a name or as an IP address
+certificateNames :: X.Certificate -> String -> IO Bool
+certificateNames cert host = do
+  address <- (Just <$> getAddrInfo (Just defaultHints{addrFlags = [AI_NUMERICHOST]}) (Just host) Nothing)
+               `E.catch` \(_ :: IOException) -> return Nothing
+  return $ case address of
+    Just (info : _) -> bytes (addrAddress info) `elem` addresses
+    _               -> null $ V.hookValidateName V.defaultHooks host cert
+  where
+  addresses = case X.extensionGet (X.certExtensions cert) of
+    Just (X.ExtSubjectAltName names) -> [ip | X.AltNameIP ip <- names]
+    Nothing                          -> []
+  bytes (SockAddrInet _ a) = let (b1,b2,b3,b4) = hostAddressToTuple a in BE.pack [b1,b2,b3,b4]
+  bytes (SockAddrInet6 _ _ a _) =
+    let (w1,w2,w3,w4,w5,w6,w7,w8) = hostAddress6ToTuple a
+    in BE.pack $ concat [[fromIntegral (w `div` 256), fromIntegral (w `mod` 256)] | w <- [w1,w2,w3,w4,w5,w6,w7,w8]]
+  bytes _ = BE.empty
+
+leafOf :: X.CertificateChain -> Maybe X.Certificate
+leafOf (X.CertificateChain (leaf : _)) = Just $ X.signedObject $ X.getSigned leaf
+leafOf _ = Nothing
 
 tlsClose ctx= bye ctx >> contextClose ctx
 
 maybeTLSServerHandshake
-  :: FilePath -> FilePath -> Socket -> BL8.ByteString -> TransIO ()
-maybeTLSServerHandshake certpath keypath sock input= do
- c <- liftIO $ doesFileExist "cert.pem"
- k <- liftIO $ doesFileExist "key.pem"
- when (not c || not k) $ error "cert.pem and key.pem must exist withing the current directory"
+  :: Maybe Mutual -> FilePath -> FilePath -> Socket -> BL8.ByteString -> TransIO ()
+maybeTLSServerHandshake mutual certpath keypath sock input= do
+ c <- liftIO $ doesFileExist certpath
+ k <- liftIO $ doesFileExist keypath
+ when (not c || not k) $ error $ certpath ++ " and " ++ keypath ++ " must exist"
  if ((not $ BL.null input) && BL.head input  == 0x16)
    then  do
+        shown <- liftIO $ newIORef Nothing    -- the certificate of the client, if it shows one
         mctx <- liftIO $ ( do
 
-              ctx <- makeServerContext (ssettings certpath keypath) sock  input
+              let params = maybe id (askCertificate shown) mutual $ ssettings certpath keypath
+              ctx <- makeServerContext params sock  input
               TLS.handshake ctx
               return  $ Just ctx )
                `catch` \(e:: SomeException) -> do
@@ -88,16 +142,41 @@ maybeTLSServerHandshake certpath keypath sock input= do
                      return Nothing               -- !> "after handshake"
 
         case mctx of
-          Nothing -> return ()
+          Nothing -> refuse
           Just ctx -> do
              tr "TLS CONNECTION"
              -- modifyState $ \(Just c) -> Just  c{connData= Just $ TLSNode2Node $ unsafeCoerce ctx}
              conn <- getSData <|> error "TLS: no socket connection"
              liftIO $ writeIORef (connData conn) $  Just $ TLSNode2Node $ unsafeCoerce ctx 
+             liftIO $ readIORef shown >>= writeIORef (peerNames conn) . fmap certificateNames
              tctx <- makeParseContextFromStream $ BL8.fromStrict <$> TLS.recvData ctx
              modify $ \s -> s{ parseContext= tctx }
              onException $ \(e:: SomeException) -> liftIO $ TLS.contextClose ctx
-   else return ()
+   else refuse
+ where
+ -- with mutual TLS there is nothing to do with a connection that is not a correct TLS one
+ refuse = when (isJust mutual) $ do
+   conn <- getSData
+   mclose conn
+   empty
+
+-- | Ask the client for a certificate. A client without it completes the handshake, because it can be a browser: a node
+-- without it is refused later, when it says that it is a node. One not signed by the authority fails the handshake
+askCertificate :: IORef (Maybe X.Certificate) -> Mutual -> ServerParams -> ServerParams
+askCertificate shown mutual params = params
+  { TLS.serverWantClientCert = True
+  , TLS.serverCACertificates = C.listCertificates $ authority mutual
+  , TLS.serverHooks = (TLS.serverHooks params){ TLS.onClientCertificate = check }
+  }
+  where
+  check (X.CertificateChain []) = return TLS.CertificateUsageAccept
+  check chain = do
+    errors <- unsigned (authority mutual) chain
+    if null errors
+      then do
+        writeIORef shown $ leafOf chain
+        return TLS.CertificateUsageAccept
+      else return $ TLS.CertificateUsageReject $ TLS.CertificateRejectOther $ show errors
 
 ssettings :: FilePath -> FilePath -> ServerParams
 ssettings certpath keypath = unsafePerformIO $ do
@@ -105,11 +184,14 @@ ssettings certpath keypath = unsafePerformIO $ do
       return $ makeServerSettings    cred
 
 
-maybeClientTLSHandshake :: String -> Socket -> BL8.ByteString -> TransIO ()
-maybeClientTLSHandshake hostname sock input = do
+maybeClientTLSHandshake :: Maybe Mutual -> String -> Socket -> BL8.ByteString -> TransIO ()
+maybeClientTLSHandshake mutual hostname sock input = do
+   WebService external <- getSData <|> return (WebService False)
+   let cluster = if external then Nothing else mutual
+   shown <- liftIO $ newIORef Nothing         -- the certificate of the node that is called, when it is verified
    mctx <- liftIO $ (do
            global <- getSystemCertificateStore
-           let sp= makeClientSettings global hostname
+           let sp= maybe id (verifyServer shown hostname) cluster $ makeClientSettings global hostname
            ctx <- makeClientContext sp sock input
            TLS.handshake ctx
            return $ Just ctx)
@@ -121,12 +203,29 @@ maybeClientTLSHandshake hostname sock input = do
         --modifyState $ \(Just c) -> Just  c{connData= Just $ TLSNode2Node $ unsafeCoerce ctx}
         conn <- getSData <|> error "TLS: no socket connection"
         liftIO $ writeIORef (connData conn) $  Just $ TLSNode2Node $ unsafeCoerce ctx
+        liftIO $ readIORef shown >>= writeIORef (peerNames conn) . fmap certificateNames
         tctx <- makeParseContextFromStream $ TLS.recvData ctx  >>= return . BL.fromChunks . (:[])
         -- let tctx= ParseContext (TLS.recvData ctx >>= return . SMore . BL.fromChunks . (:[]))
         --                        mempty (unsafePerformIO $ newIORef False)
         modify $ \st -> st{parseContext= tctx}
         liftIO $ writeIORef (istream conn) tctx
         onException $ \(_ :: SomeException) ->  liftIO $ TLS.contextClose ctx
+
+-- | Show our certificate, and accept only a node whose certificate the authority signed for the host that is called
+verifyServer :: IORef (Maybe X.Certificate) -> String -> Mutual -> ClientParams -> ClientParams
+verifyServer shown hostname mutual params = params
+  { TLS.clientShared = (TLS.clientShared params)
+      { TLS.sharedCAStore = authority mutual, TLS.sharedValidationCache = V.exceptionValidationCache [] }
+  , TLS.clientHooks = (TLS.clientHooks params)
+      { TLS.onCertificateRequest = \_ -> return $ Just $ credential mutual
+      , TLS.onServerCertificate = \_ _ _ chain -> do
+          errors <- unsigned (authority mutual) chain
+          named <- maybe (return False) (`certificateNames` hostname) $ leafOf chain
+          if null errors && named
+            then writeIORef shown (leafOf chain) >> return []
+            else return $ if null errors then [V.NameMismatch hostname] else errors
+      }
+  }
 
 makeClientSettings global hostname= ClientParams{
          TLS.clientEarlyData= Nothing
@@ -260,4 +359,7 @@ initTLS= return ()
 
 initTLS' :: MonadIO m => FilePath -> FilePath -> m ()
 initTLS' _ _ = return ()
+
+initTLSMutual :: MonadIO m => FilePath -> FilePath -> FilePath -> m ()
+initTLSMutual _ _ _ = return ()
 #endif

@@ -12,7 +12,7 @@
 -- Author: Alabado sea Dios que inspira todo lo bueno que hago. Porque Él es el que obra en mi
 --
 {-# LANGUAGE ScopedTypeVariables #-}
-module Transient.Move.Job(job, jobTask, config, runJobs,collectc,getMicroSeconds, Ping(..)) where
+module Transient.Move.Job(job, jobTask, config, runJobs,collectc,getMicroSeconds, Ping(..), claimJobs) where
 import Transient.Internals
 import Transient.Move.Internals
 import Transient.Move.Defs
@@ -30,6 +30,7 @@ import Control.Exception.Base hiding (onException)
 import Control.Monad
 import Data.List
 import qualified Data.Map as M
+import qualified Data.Set as Set
 import Data.Maybe
 import Data.Typeable
 import Data.IORef
@@ -45,9 +46,6 @@ import Control.Concurrent(threadDelay)
 -- when the program is restarted if it executes `runJobs`.
 --
 -- if the thread and all his children becomes inactive the job is removed and it is no longer activated when the program restarts. Until then, the job can send new processes down to the next statements of the monad
--- https://gitter.im/Transient-Transient-Universe-HPlay/Lobby?at=6317a1c49d3c186299eb6db3
-
--- The above one does not work. use this:
 -- https://matrix.to/#/!kThWcanpHQZJuFHvcB:gitter.im/$RuHHrgBX410PbJV5TBVEStNGoZgLhBl1SKh6ogxQurk?via=gitter.im&via=matrix.org&via=matrix.freyachat.eu
 
 -- Or search for "On-flow jobs for better composability and clean program design & ease verification"
@@ -74,12 +72,18 @@ job= job' Nothing
 --
 --  * by the next 'job': the computation has advanced, and the previous one is not needed.
 --
---  * when a call to another node ('Transient.Move.Cloud.runAt' etc.) is sent without error: the rest of the computation is
---    in the other node, with its own jobs. If the sending fails the job stays, and it is launched again when the node
---    recovers (see 'runJobs').
+--  * when a call to another node ('Transient.Move.Cloud.runAt' etc.) is answered, with a result or with the notice that
+--    it has finished there: the rest of the computation is in the other node, with its own jobs. Sending it is not enough,
+--    since a write in a socket can succeed and the message be lost. If the sending fails, or the link fails before the
+--    answer, the job stays and it is launched again when the node recovers (see 'runJobs'). So the call is done "at least
+--    once": if what is lost is the answer, it is executed again. With a connection that is not between nodes (a browser,
+--    HTTP) there is no answer to wait for and the job is closed when the call is sent.
 --
--- The second rule closes the job when the first call of a computation is sent, even if the computation has more calls
--- still to be sent, as in @job; t1 <*> t2@: the job is closed when @t1@ is sent. The execution of @t2@ is not the
+-- To avoid the repetition, 'Transient.Move.Internals.idempotent' before the job: the called node drops the call that is
+-- sent again if it already has it (running, or under a job of its own that will resume it).
+--
+-- The second rule closes the job when the first call of a computation is answered, even if the computation has more calls
+-- still to be sent, as in @job; t1 <*> t2@: the job is closed by the answer to @t1@. The execution of @t2@ is not the
 -- responsibility of the job, but of the computation that has to be protected as a whole. For that, 'jobTask'.
 job' :: Maybe String -> Cloud ()
 job' mname = jobWith False mname
@@ -118,15 +122,28 @@ jobWith scoped mname  =  local  $ sandboxData (ofType:: PrevClos) $ do
 
 
   myNode <- getMyNode
-  let this= Job { jobClosure = thisclos, jobNode = myNode, jobError = Nothing, jobScoped = scoped }
+  let this= Job { jobClosure = thisclos, jobNode = myNode, jobError = Nothing, jobScoped = scoped, jobSent = Nothing }
   liftIO $ atomically $ newJob this
+  -- a job is a promise that the computation will finish even if the process dies: it is on disk before the program goes on
+  liftIO syncCache
 
   setData  this
   onException $ \(e :: SomeException) -> do
-     -- distinguish connection errors to reschedule jobs when nodes recover   
+    -- Only a job that still exists is updated. A job is deleted when its send succeeds, and an error of an earlier attempt
+    -- of that send can be reported after it (the first send fails some seconds late, when the job, launched again, has
+    -- already sent). Writing the record again would leave a pending job for a closure that has been released: launching it
+    -- fails with \"NO EVAR IN CLOSURE\"
+    let update failed = liftIO $ atomically $ do
+          let ref = getDBRef $ keyResource this
+          open <- isJust <$> readDBRef ref
+          when open $ writeDBRef ref failed
+    -- distinguish connection errors to reschedule jobs when nodes recover
     case fromException e of
-      Just (ConnectionError _ node) -> liftIO $ atomically $ writeDBRef (getDBRef $ keyResource this)  this{jobNode=node, jobError= Just $ show e}
-      Nothing ->                       liftIO $ atomically $ writeDBRef (getDBRef $ keyResource this)  this{jobError= Just $ show e}
+      Just (ConnectionError _ node) -> update this{jobNode=node, jobError= Just $ show e}
+      -- a thread of the job that is cancelled (e.g. the internal timeout of a connection attempt) is not a failure of
+      -- the job: it must not undo the node that a 'ConnectionError' of another thread recorded
+      Nothing | fromException e == Just ThreadKilled -> return ()
+      Nothing ->                       update this{jobError= Just $ show e}
   return()
 
 -- | Remove a job from TCache and clear it from the current state.
@@ -141,12 +158,37 @@ jobRemove job= do
 newtype AllJobsExecutedFor= AllJobsExecutedFor Node
 
 
+-- | The jobs that wait for @node@, to be launched now: in the same transaction they are marked as of @owner@, the node
+-- that launches them. Several 'Ping's of a node can arrive at once (it connects, this node connects to it, it announces
+-- itself) and each job has to be launched only once. A job whose send fails again waits for that node again (see the
+-- exception handler of 'job'). If it fails for another reason, it stays as a job of @owner@, which launches it again
+-- when it restarts.
+claimJobs :: Node -> Node -> STM [Job]
+claimJobs node owner = do
+  refs <- jobNode .==. node :: STM [DBRef Job]
+  fmap catMaybes $ forM refs $ \ref -> do
+    j <- readDBRef ref >>= maybe (error $ "claimJobs: job not found " ++ show ref) return
+    -- a call that has been sent and not answered is not launched while the link is not lost
+    if isJust (jobSent j) then return Nothing
+    else do
+      let claimed = j{jobNode= owner}
+      writeDBRef ref claimed
+      return $ Just claimed
+
+-- | When the node starts, the answers of the calls that were sent can not arrive any more: their jobs are its own again
+recoverSentJobs :: Node -> STM ()
+recoverSentJobs owner = do
+  sent <- indexOf jobSent
+  forM_ [ref | (Just _, refs) <- sent, ref <- refs] $ \ref -> do
+    mj <- readDBRef ref
+    forM_ mj $ \j -> writeDBRef ref j{jobNode= owner, jobSent= Nothing}
+
 -- | Resume all pending 'job's on startup: replays each saved closure so the
--- computation continues from where it was interrupted.  Also listens for 'Ping'
--- messages from other nodes to resume jobs that were running there.
+-- computation continues from where it was interrupted.  Also listens for 'Ping',
+-- which says that a node is alive (it started, or a connection with it was
+-- established), to launch again the jobs whose sending to that node failed.
 runJobs :: Cloud ()
 runJobs= forkCloud $ do
-  onAll $ liftIO $ index jobNode
   local $ option "jobs" "manage jobs"
   onAll clearJobs <|> execJobs
   where
@@ -166,6 +208,7 @@ runJobs= forkCloud $ do
   
   startJobs= do
     mynode <- getMyNode
+    liftIO $ atomically $ recoverSentJobs mynode
     launchJobsForNode mynode
 
 
@@ -191,9 +234,9 @@ runJobs= forkCloud $ do
        
   launchJobsForNode :: Node -> TransIO ()
   launchJobsForNode node= do
-    dbrjobs <- liftIO $ atomically $  jobNode .==. node :: TransIO [DBRef Job]
-    j <- for $ reverse dbrjobs
-    job@(Job dbr _ _ _) <- (liftIO $  atomically $ readDBRef j) `onNothing` error ("runJobs(commJobs): job not found " ++ show j)
+    mynode <- getMyNode
+    claimed <- liftIO $ atomically $ claimJobs node mynode
+    job@(Job dbr _ _ _ _) <- for $ reverse claimed
 
     let (s,clos) = getSessClosure dbr ::  (SessionId, ClosureId)
 
@@ -262,6 +305,8 @@ collectc n delta action= Cloud $ sandboxDataCond preserveCollectFlag $ unCloud $
   initState <- gets withLog
   states <- onAll $ liftIO $ newIORef M.empty
   onAll $ newRState $ CollectJobs []
+  -- the connection of the request that completes the collection, whose response is for what follows it
+  completing <- onAll $ liftIO $ newIORef Nothing
 
   -- liftCloud: only the calling node goes on after the collection. A node that is called inside it replays the path through
   -- the collection and must stop with the response of its endpoint, as with any other collect
@@ -278,8 +323,17 @@ collectc n delta action= Cloud $ sandboxDataCond preserveCollectFlag $ unCloud $
 
             -- add to the list of collect jobs to delete at the end of collect
             Ref ref  <- tryState <|> error "collectc: no state Ref CollectJobs"
-            Just (CollectJobs jobs) <- liftIO $ readIORef ref
-            liftIO $ writeIORef ref $ Just $ CollectJobs $ j:jobs
+            count <- liftIO $ atomicModifyIORef' ref $ \mjobs ->
+                       let jobs= maybe [] (\(CollectJobs js) -> js) mjobs
+                       in (Just $ CollectJobs $ j:jobs, length jobs + 1)
+
+            -- this branch ends here, and with it its thread: without this, the response of the request would be ended
+            -- before the computation that follows the collection could write in it
+            when (count == n) $ do
+              mconn <- getData
+              forM_ mconn $ \conn -> liftIO $ do
+                mine <- atomicModifyIORef' keptResponses $ \k -> (Set.insert (idConn conn) k, not $ Set.member (idConn conn) k)
+                when mine $ writeIORef completing $ Just conn
 
           -- merge all states for the result
           onAll $  do
@@ -299,6 +353,18 @@ collectc n delta action= Cloud $ sandboxDataCond preserveCollectFlag $ unCloud $
         _ -> merged
   modify $ \st -> st{mfData= M.delete (typeOf emptyLog) mergedPrev
                     , mfLog= (mfLog st){restLog= maybe (restLog $ mfLog st) (restLog . unsafeCoerce) $ M.lookup (typeOf emptyLog) merged}}
+
+  -- what follows the collection serves the request that completed it
+  onAll $ do
+    mconn <- liftIO $ atomicModifyIORef' completing $ \c -> (Nothing, c)
+    forM_ mconn $ \conn -> do
+      liftIO $ atomicModifyIORef' keptResponses $ \k -> (Set.delete (idConn conn) k, ())
+      endWithResponse conn
+
+  -- what follows the collection starts at the root: the closures where the branches left the dialogue with the nodes are gone
+  onAll $ do
+    mclos :: Maybe (M.Map Int (IORef Closure)) <- getData
+    liftIO $ forM_ (maybe [] M.elems mclos) $ \ref -> writeIORef ref dbClos0
 
   -- remove all the jobs inside  collectc
   CollectJobs js <- onAll $ getRState <|> return (CollectJobs []) 

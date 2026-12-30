@@ -203,13 +203,14 @@ hashStep :: Int -> Int -> Int
 -- (it is of 32 bits in the wasm backend, where the product overflows).
 hashStep h c = fromIntegral ((fromIntegral h * 31 + fromIntegral c) `mod` (2147483647 :: Int64))
 
-hashExec, hashDone, hashWait, hashApp, hashTerm, hashNode :: Int
+hashExec, hashDone, hashWait, hashApp, hashTerm, hashNode, hashAlt :: Int
 hashExec= 1
 hashDone= 2
 hashWait= 3
 hashApp= 4
 hashNode= 6   -- entering a node of an applicative: nested nodes start at different points of the path
 hashTerm= 5   -- the first term of an applicative, whatever its steps: it can not coincide with the path inside the term
+hashAlt= 7    -- an alternative taken after a first alternative left pending inside a term of an applicative: its path can not coincide with the one of the second term, that starts at the hash of the end of the first
 
 -- | TranShip describes the context of a TransientIO computation:
 data TranShip = forall a b. TranShip
@@ -451,6 +452,8 @@ apTransIO mf mx =  do
     Log{partLog= LogB seg0, hashClosure= hc} <- gets mfLog
     let h0= hashStep hc hashNode
     modify $ \s -> s{mfLog= (mfLog s){hashClosure= h0}}
+    -- what remains to be replayed at the start of the node
+    ParseContext _ buf0 _ <- gets parseContext
     let n0   = length seg0
         hL   = hashStep h0 hashTerm     -- after the first term, whatever its steps
         hEnd = hashStep h0 hashApp      -- after the node
@@ -493,7 +496,10 @@ apTransIO mf mx =  do
                     let marked= BS.pack "e/" <> own
                         skip | marked `isPrefixOfL` buf = marked
                              | otherwise                    = own
-                    when (not (BS.null skip) && skip `isPrefixOfL` buf) $
+                        -- a first term that read its value from this buffer has nothing left to skip: what follows
+                        -- can have the same text (e.g. two terms that return @()@)
+                        consumed = buf0 == BSL.fromStrict own <> buf
+                    when (not consumed && not (BS.null skip) && skip `isPrefixOfL` buf) $
                        modify $ \st -> st{parseContext= (parseContext st){buffer= BSL.drop (fromIntegral (BS.length skip)) buf}}
                     runSync ld
 
@@ -558,10 +564,13 @@ apTransIO mf mx =  do
                          Just r  -> return r
         xparallelUnmarked= do
           after <- gets execMode
-          when (after == Remote && not wasRemote) $ modify $ \s -> s{execMode= Parallel}
-          xparallel `orElse` (modify (\s -> s{execMode= after}) >> empty)
+          let unmarked= after == Remote && not wasRemote
+          when unmarked $ modify $ \s -> s{execMode= Parallel}
+          -- the mark is restored only if it was removed here: the mode that the first term left (e.g. Parallel, after an
+          -- async) is what the node that contains this one looks at
+          xparallel `orElse` (when unmarked (modify $ \s -> s{execMode= after}) >> empty)
 
-    r <-  (fparallel `orElse` xparallelUnmarked) `orElse` (restoreflag >> setHash hEnd >> empty)
+    r <-  (fparallel `orElse` xparallelUnmarked) `orElse` (restoreflag >> setHash (hashStep hEnd hashWait) >> empty)
     restoreflag
     return r
 
