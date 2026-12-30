@@ -10,6 +10,8 @@
 # code is the number of programs that failed. The nodes of a cluster end by themselves, so the ports of each program are its own
 # (BASE + 4 * i).
 S=$(cd $(dirname $0) && pwd); TAG=$1; B=$2; P=$3; SEED=$4; N=$5; J=${6:-4}
+# Cloud needs a bigger unit than the local generator: the latency of a remote call must be small compared with it
+export UNIT=${UNIT:-300000}
 R=$S/run-$TAG; rm -rf "${R:?}"; mkdir -p $R
 
 one() {   # one <i>: the cluster of the program i; writes its line in $R/line-<i>

@@ -60,11 +60,11 @@ compile :: Tree -> String -> TransIO String
 compile (Leaf Ret)       x = return x
 compile (Leaf (Async d)) x = asyncD d x
 compile (Leaf (React d)) x = reactD d x
-compile (Leaf (At _ _))  _ = error "generator: an atom of a node needs the Cloud runner"
 compile (Group t)        x = compile t x
 compile (Bin AltOp  a b) x = compile a x <|> compile b x
 compile (Bin MonOp  a b) x = compile a x <>  compile b x
 compile (Bin BindOp a b) x = compile a x >>= compile b
+compile _                _ = error "generator: calls to nodes (at, wormhole, teleport) need the Cloud runner"
 
 ------------------------------------------------------------------ main
 
