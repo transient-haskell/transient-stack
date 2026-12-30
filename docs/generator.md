@@ -66,33 +66,88 @@ All the nodes build the same tree (same `SEED`), because a called node replays t
 
 ## Running it
 
-Local (a single process):
+### Local (a single process)
 
 ```
-cabal test generator                                      # 50 random programs
+cabal test generator                                      # 50 random programs, random seed
 cabal test generator --test-options="200 seed=1 ordered"  # 200 programs, seed 1, results compared in order
-generator 1 seed=<S> [nomon] [ordered] [serial|parallel]  # one program again
 ```
 
-`nomon` generates no `<>`; `ordered` also compares the order of arrival; `serial|parallel` forces the execution mode.
-The exit code is the number of programs that failed. **Every failure prints the command that runs only that program
-again.**
+or, once built, directly: `generator [N] [seed=S] [nomon] [ordered] [serial|parallel]`.
 
-In a cluster (`tests/distributed/rungeneratorcloud.sh`):
+* `N`: number of programs (default 50). The program `i` is the one of the seed `S + i`.
+* `seed=S`: the starting seed; without it a random one, which is printed.
+* `nomon`: no `<>`. `ordered`: the order of arrival is also compared (the programs with ties are discarded).
+* `serial|parallel`: force the execution mode of the computation.
 
-```
-distributed/rungeneratorcloud.sh <tag> generatorcloud <base port> <seed> <trials> [parallel]
-```
+It prints one line per program and a summary. The exit code is the number of programs that failed. **Every failure
+prints the command that runs only that program again** (`replay:`).
 
-Each program runs in a cluster of its own (a leader and three nodes, ports `base + 4*i`), several clusters at the
-same time. The nodes identify a closure by the **path of the execution**, not by the code: two different programs that reach
-the same path would use the closure of the other one, so a cluster that has run another program is not a test of the
-library. Binaries: `tests/GeneratorCloud.hs` (`generatorcloud`), `tests/GeneratorShrinks.hs` (`generatorshrinks`).
+### In a cluster (Cloud)
 
-Run the scripts from a local disk (`/tmp`), not from a mounted folder: the mounts do not support `mkfifo` and are slow.
+The cluster runner is a script, not a cabal test: it starts four nodes per program and needs a local disk.
 
-Environment: `SEED`, `TRIALS` (per cluster), `UNIT`, `GEN_TELE=1`, and `TREE="<text of a tree>"`, which runs that program
-instead of the one of the seed.
+1. Build the binary (once, and again after changing the library):
+
+   ```
+   cd transient-stack
+   cabal build transient-universe:lib:transient-universe
+   cabal exec -- ghc -package transient -package transient-universe -package bytestring -package directory \
+       -package unix -package TCache -package random -threaded -O1 -itransient-universe/tests \
+       -outputdir /tmp/bld-gc -o /tmp/dtests/generatorcloud transient-universe/tests/GeneratorCloud.hs
+   cp transient-universe/tests/distributed/rungeneratorcloud.sh /tmp/dtests/
+   ```
+
+   Run from a **local disk** (`/tmp/dtests` here): the mounted folders do not support `mkfifo` and are slow.
+
+2. Run it:
+
+   ```
+   cd /tmp/dtests
+   ./rungeneratorcloud.sh <tag> generatorcloud <base port> <seed> <trials> [parallel]
+   ./rungeneratorcloud.sh gc1 generatorcloud 30000 0 20 4     # 20 programs, seeds 1..20, 4 clusters at a time
+   ```
+
+   * `tag`: name of the folder `run-<tag>` with the console of every node (`run-gc1/p<i>/n<k>/out.log`) and the result.
+   * `base port`: the program `i` uses the ports `base + 4*i` .. `+3`. Take a range that nobody uses (two runs at the
+     same time need different ranges).
+   * `seed`, `trials`: the program `i` is the one of the seed `seed + i`.
+   * `parallel`: clusters at the same time (default 4). Each program runs in a cluster **of its own** (a leader and
+     three nodes of this machine): the nodes identify a closure by the path of the execution, not by the code, so a
+     cluster that has run another program is not a test of the library.
+
+   A cluster takes up to 40 seconds. 20 programs with 4 clusters at a time take a few minutes.
+
+3. Read the result. One line per program and the summary; the exit code is the number of failures:
+
+   ```
+   ok   3  return "x" >>= \x -> asyncD 2 x <|> reactD 1 x
+   ok   4  return "x" >>= \x -> asyncD 4 x <|> (reactD 4 x <> asyncD 1 x <|> at 2 (asyncD 5 x))
+   FAIL 17  return "x" >>= \x -> (at 3 (at 1 (asyncD 3 x) <> return x <> asyncD 6 x <> at 2 (asyncD 6 x))) <> return x <|> reactD 2 x
+        expected ["x","x@3@1@3x@3x@3x@3@2@3@0x"]
+        got      ["x","x@3@1@3x@3x@3x@3@2@0@0x"]
+        replay:   SEED=16 TRIALS=1
+   passed 19 of 20   failed 1   seed=0
+   ```
+
+   The program is printed in the notation of the generator: `asyncD d x` is an `async` of `d` units, `reactD d x` the same
+   through `react`, `at k t` is `runAt node_k t`. A value carries the nodes that it went through: `x@3@1` is a value
+   that was computed in the node 3 and then in the node 1; the last `@k` is where it arrived. A result that is right
+   but computed in the wrong node is a failure.
+
+4. Run again only the failed program, with the `replay:` line (the seed is the one of the program minus one):
+
+   ```
+   ./rungeneratorcloud.sh rp generatorcloud 31500 16 1 1
+   ```
+
+   The console of each node is in `run-rp/p1/n0/out.log` (the leader) to `n3`. If the library is compiled with the
+   `debug` flag (`cabal build --constraint="transient +debug"`), the nodes print the trace of the execution.
+
+Environment variables (they are read by the nodes, so set them before the script): `UNIT` (microseconds of a unit of
+logical time; default 300000 in the cluster, 60000 locally: it has to be large compared with the latency of a call),
+`GEN_TELE=1` (also `Worm`/`Port`, see above), `TREE="<text of a tree>"` (run that program instead of the one of the seed),
+`SEED` and `TRIALS` (for the nodes; the script sets them).
 
 ### Reducing a failure
 
