@@ -225,7 +225,7 @@ Once you learn something interesting, you can [contribute to the wiki](https://g
 ## Testing
 
 * `cabal test generator`: random programs checked against a pure oracle (operators, nesting, timing). It is the main
-  guard of the applicative. In a cluster, with remote calls, and with reduction of failures: [docs/generator/README.md](docs/generator/README.md).
+  guard of the applicative. In a cluster, with remote calls, and with reduction of failures: [docs/generator.md](docs/generator.md).
 * `cabal test distributed`: the 29 distributed tests of `transient-universe/tests/AssertTests.hs`, each one in four nodes of the machine.
 * `transient-universe/tests/distributed/runall.sh`: 42 scenarios of restart, jobs, applicatives over several nodes, federated
   nodes... (about 35 minutes; run it from a local disk).

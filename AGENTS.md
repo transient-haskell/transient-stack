@@ -47,7 +47,7 @@ This file provides guidance to agents when working with code in this repository.
 - **Resource cleanup**: Use `onFinish` for guaranteed cleanup, not `onException` for resource management
 - **Exception control**: `continue` resumes execution AFTER the handler scope, not at the failure point
 
-## Random program generator (see `docs/generator/README.md`)
+## Random program generator (see `docs/generator.md`)
 
 - **What it is**: random programs of `<|>`, `>>=`, `<>` with async/react atoms (and `runAt`/`wormhole`/`teleport` in a cluster), checked against a pure oracle with logical time. Run it before touching the applicative (`CEngine`/`LEngine`): `cabal test generator`.
 - **Cluster runner**: `tests/distributed/rungeneratorcloud.sh <tag> generatorcloud <base port> <seed> <trials> [parallel]`; reduce a failure with `tests/distributed/shrinkgeneratorcloud.py`. Every failure prints the command that replays it.
