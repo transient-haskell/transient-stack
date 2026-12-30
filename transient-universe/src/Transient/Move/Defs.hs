@@ -5,7 +5,7 @@
 -- Dedicado a Jesucristo, mi salvador
 -- Y a mi hija
 
-module Transient.Move.Defs (module Transient.Move.Defs, Log(..), LogSeg(..), LogB(..), FragmentType(..), ClosureKey, emptyLog, hashStep, hashExec, hashDone, hashWait, hashApp, hashTerm, hashNode) where
+module Transient.Move.Defs (module Transient.Move.Defs, Log(..), LogSeg(..), LogB(..), FragmentType(..), ClosureKey, emptyLog, hashStep, hashExec, hashDone, hashWait, hashApp, hashTerm, hashNode, hashAlt) where
 
 import Transient.Internals
 import Transient.EVars

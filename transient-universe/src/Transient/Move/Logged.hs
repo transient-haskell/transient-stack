@@ -169,7 +169,7 @@ receive1  isTeleport lc = do
       -- a closure within an applicative term can not be the last one: the other term would not be resolved there
       when isfromremote $ do
         pc@PrevClos{isApplicativ= app} <- getData `onNothing` noExState "receive1"
-        when (not app) $ setLastClosureForConnection (idConn conn)  (getDBRef (kLocalClos s2 closr))
+        when (not app) $ setLastClosureForConnection (idConn conn')  (getDBRef (kLocalClos s2 closr))
         -- the endpoints that follow are created in the session of the remote closure that answered: the names of the
         -- endpoints are the same in all the nodes, and so must be their sessions
         -- the first endpoint of a call (the calling node, not in recover) receives the responses of the third: the
@@ -192,7 +192,7 @@ receive1  isTeleport lc = do
       -- a closure within an applicative term can not be the last one: the other term would not be resolved there
       when isfromremote $ do
         pc@PrevClos{isApplicativ= app} <- getData `onNothing` noExState "receive1"
-        when (not app) $ setLastClosureForConnection (idConn conn)  (getDBRef (kLocalClos s2 closr))
+        when (not app) $ setLastClosureForConnection (idConn conn')  (getDBRef (kLocalClos s2 closr))
         -- the endpoints that follow are created in the session of the remote closure that answered: the names of the
         -- endpoints are the same in all the nodes, and so must be their sessions
         -- the first endpoint of a call (the calling node, not in recover) receives the responses of the third: the
@@ -430,7 +430,7 @@ endpoint1 pin onSubscribe maybeName = do
                   -- its step must be applied here, or the alternative would get the name of the endpoint that is skipped
                   app <- gets isApplicative
                   void $ modifyLog (\l -> l {recover = True, partLog=mempty,restLog= tail restLog
-                                              ,hashClosure= if app then hashStep hash hashTerm else hashStep (hashStep hash hashExec) hashWait})
+                                              ,hashClosure= if app then hashStep (hashStep hash hashTerm) hashAlt else hashStep (hashStep hash hashExec) hashWait})
                   
                 else do
                   tr "set the log for alternative computation"
@@ -616,7 +616,7 @@ logged' compact mx =  sandboxDataCond handle $ do
               waitMark= wait
               -- in an applicative the first term counts as one step whatever it is resolved or not ('apTransIO'): same
               -- hash as the path with its value, so that endpoint names do not depend on whether it was resolved
-              waitHash finalLog= if app then hashStep (hashClosure initialLog) hashTerm
+              waitHash finalLog= if app then hashStep (hashStep (hashClosure initialLog) hashTerm) hashAlt
                                         else hashStep (hashClosure finalLog) hashWait
           tr ("finish logged stmt of type",typeOf logit, "with empty")
           prevc <- getData `onNothing` noExState "logged"

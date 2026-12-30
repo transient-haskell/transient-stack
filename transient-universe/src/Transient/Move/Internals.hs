@@ -479,12 +479,6 @@ wormhole node (Cloud comp) =  local $  do
                   liftIO $ writeIORef (remoteNode conn) $ Just node
                   -- tr("WORMHOLE",node)
                   setData conn {synchronous = maybe False synchronous moldconn, calling = True}
-                  -- a call inside a 'collect' starts at the root of the called node, not at the closure where the previous call
-                  -- left the dialogue (successive calls outside of a collect do continue there: they share the stack of the called
-                  -- node). That closure can be gone by then: the finish of the previous call (see 'notifyCallingNode') arrives when
-                  -- its thread ends, which is concurrent with the calls that follow it (the rounds of successive 'collectc')
-                  incollect <- maybe False isCollect <$> getData
-                  when incollect $ updateLastClosureForConnection (idConn conn) dbClos0
                   prevprevclos <- tryState <|> noExState "teleport"
                   r <- comp
                   delState $ ClosToRespond dbClos0

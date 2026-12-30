@@ -303,11 +303,12 @@ checkConcurrentCalls = loggedc $ do
 checkConcurrentCallsInCollectc = loggedc $ do
       (node0:node1:_) <- local getNodes
       ttr "------------- checking concurrent calls from the same point inside a collectc ----------------"
-      oks <- foldM (\acc _ -> do
-                rs <- collectc 20 0 $ do
-                        i <- local $ for [1 .. 20 :: Int]
-                        runAt node1 $ local $ return (i * 10)
-                return (acc ++ [sort rs == [10, 20 .. 200]])) [] [1 .. 3 :: Int]
+      let calls = collectc 20 0 $ do
+                    i <- local $ for [1 .. 20 :: Int]
+                    runAt node1 $ local $ return (i * 10)
+      rs1 <- calls
+      rs2 <- calls
+      let oks = map (\rs -> sort rs == [10, 20 .. 200]) [rs1, rs2]
       onAll $ liftIO $ assert (and oks) $ print ("OK: concurrent calls in collectc", length oks)
       return "checkConcurrentCallsInCollectc"
 

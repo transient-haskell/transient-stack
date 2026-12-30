@@ -361,6 +361,11 @@ collectc n delta action= Cloud $ sandboxDataCond preserveCollectFlag $ unCloud $
       liftIO $ atomicModifyIORef' keptResponses $ \k -> (Set.delete (idConn conn) k, ())
       endWithResponse conn
 
+  -- what follows the collection starts at the root: the closures where the branches left the dialogue with the nodes are gone
+  onAll $ do
+    mclos :: Maybe (M.Map Int (IORef Closure)) <- getData
+    liftIO $ forM_ (maybe [] M.elems mclos) $ \ref -> writeIORef ref dbClos0
+
   -- remove all the jobs inside  collectc
   CollectJobs js <- onAll $ getRState <|> return (CollectJobs []) 
   onAll $ mapM_ jobRemove js

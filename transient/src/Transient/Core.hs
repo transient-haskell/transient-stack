@@ -1795,6 +1795,9 @@ collectSignal saveOnSignal  number time proc'= localBack (Finish "") $ do
                 
                 forward (Finish "");
 
+                -- -- what follows the collect is not inside it
+                -- delRState (EndCollect False)
+
                 anyThreads abduce -- hang from the parent of the finish thread, inherit the state
                 liftIO $ killChildren cont  --kill remaining threads
                 
@@ -1806,7 +1809,7 @@ collectSignal saveOnSignal  number time proc'= localBack (Finish "") $ do
                 tr ("AFTER COLLECT",threadId c)
                 liftIO $ readIORef res
 
-    signal <|> timer <|> (proc `onBack` check)
+    (signal <|> timer <|> (proc `onBack` check)) <** delRState (EndCollect False)
 
 
 -- | Flag shared (as an RState) between a `collect`/`collect'` and its action, set by
