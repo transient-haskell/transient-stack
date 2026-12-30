@@ -46,3 +46,23 @@ This file provides guidance to agents when working with code in this repository.
 - **Thread safety**: Event handlers propagate to child threads automatically via state inheritance
 - **Resource cleanup**: Use `onFinish` for guaranteed cleanup, not `onException` for resource management
 - **Exception control**: `continue` resumes execution AFTER the handler scope, not at the failure point
+
+## Random program generator (see `docs/generator/README.md`)
+
+- **What it is**: random programs of `<|>`, `>>=`, `<>` with async/react atoms (and `runAt`/`wormhole`/`teleport` in a cluster), checked against a pure oracle with logical time. Run it before touching the applicative (`CEngine`/`LEngine`): `cabal test generator`.
+- **Cluster runner**: `tests/distributed/rungeneratorcloud.sh <tag> generatorcloud <base port> <seed> <trials> [parallel]`; reduce a failure with `tests/distributed/shrinkgeneratorcloud.py`. Every failure prints the command that replays it.
+- **Do not "fix" the oracle to make a program pass**: a discrepancy is either a bug of the library or a rule of the semantics that is not written down yet. Understand which before changing anything.
+
+## Closures, collect and calls to nodes
+
+- **Closure names are path hashes** (`hashStep`: `hashExec`, `hashDone`, `hashWait`, `hashApp`, `hashTerm`, `hashNode`, `hashAlt`). Two points of the program that give the same hash are the same closure in every node. An applicative that ends without a value takes `hashWait`; the alternative after an `async` in the first term of an applicative takes `hashAlt`.
+- **Destination of `teleport`**: `ClosToRespond` (we are answering), else `lastClosureForConnection` (the last closure reached on that connection: calls in sequence continue the dialogue), else `dbClos0` (the root). `receive1` records the last closure with the id of the message connection, which is the one `teleport` reads.
+- **What follows a collect starts at the root**: the branches of a collect are concurrent, so there is no "last closure" to continue from. `collectc` sets the closures of the connections to `dbClos0` when it ends, and `collect` removes `EndCollect` when it ends (by result, by time or by signal). Do not use flags for this: `EndCollect` (an `RState`) is the indicator of being inside a collect, in `collect` and `collectc`, with or without persistence.
+- **`SLast`**: `notifyCallingNode` sends it to the closure to respond to when the threads of a branch end. It arrives while the code that follows the collect is already running, so nothing that follows may depend on that closure being alive.
+- **A finalizer registered inside a collect fires at the end of the branch**, not at the end of the program: a resource that must live after the collect (a remote closure) cannot be finalized by the branch.
+
+## Running the distributed tests
+
+- Run the multi-process scripts (`runall.sh`, `assertone.sh`, `rungeneratorcloud.sh`) from a local disk (`/tmp`): the mounted folders do not support `mkfifo` and are slow. Three scenarios of `runall.sh` fail only because of that.
+- `cabal test distributed` runs the 29 distributed tests of `AssertTests.hs` (`DISTRIBUTED_ONLY="27" cabal test distributed` for some). `runall.sh` runs 42 scenarios (about 35 minutes).
+- `cabal test transient:test-transient` does not build (`Data.Default` is missing in its `build-depends`); compile `transient/tests/TestSuite.hs` with `ghc -package transient` instead.
